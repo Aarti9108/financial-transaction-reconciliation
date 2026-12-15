@@ -9,12 +9,15 @@ from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.database import SessionLocal
-from backend.models import ImportBatch, Transaction, ReconciliationResult
+from backend.models import ImportBatch, Transaction, ReconciliationResult, ReconciliationRun
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
     BatchReconciliationRequest,
     ImportBatchResponse,
     ReconciliationResultResponse,
+    ReconciliationStatus,
+    RunResponse,
+    RunResultResponse,
     TransactionCreate,
     TransactionResponse,
     ReconciliationRequest,
@@ -139,8 +142,7 @@ def get_transactions(
     )
 
 
-@app.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
-def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+def load_batch_sources(request: BatchReconciliationRequest, db: Session):
     a, b = request.source_a_batch_id, request.source_b_batch_id
     if a == b:
         raise HTTPException(400, "Select two different import batches.")
@@ -149,6 +151,7 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
     statement = (
         select(
             ImportBatch.id.label("batch_id"),
+            Transaction.id.label("transaction_id"),
             Transaction.transaction_reference,
             Transaction.amount,
             Transaction.currency,
@@ -157,6 +160,7 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
         )
         .outerjoin(Transaction, Transaction.batch_id == ImportBatch.id)
         .where(ImportBatch.id.in_([a, b]))
+        .order_by(Transaction.id)
     )
     batches = {}
     for row in db.execute(statement).mappings():
@@ -171,7 +175,70 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
         if not batches[batch_id]:
             raise HTTPException(400, f"Import batch {batch_id} is empty.")
 
-    return reconcile_transactions(batches[a], batches[b])
+    return batches[a], batches[b]
+
+
+@app.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
+def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+    return reconcile_transactions(*load_batch_sources(request, db))
+
+
+@app.post("/reconciliation-runs", response_model=RunResponse, status_code=201)
+def create_run(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+    try:
+        with db.begin():
+            sources = load_batch_sources(request, db)
+            results = reconcile_transactions(*sources, include_details=True)
+            matched = sum(result["status"] == "MATCHED" for result in results)
+            run = ReconciliationRun(
+                **request.model_dump(),
+                total_references=len(results),
+                matched_count=matched,
+                discrepancy_count=len(results) - matched,
+            )
+            db.add(run)
+            db.flush()
+            db.add_all(ReconciliationResult(run_id=run.id, **result) for result in results)
+            summary = RunResponse.model_validate(run)
+        return summary
+    except SQLAlchemyError as exc:
+        raise HTTPException(500, "Failed to save reconciliation run.") from exc
+
+
+@app.get("/reconciliation-runs", response_model=list[RunResponse])
+def list_runs(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    validate_pagination(skip, limit)
+    return (
+        db.query(ReconciliationRun)
+        .order_by(ReconciliationRun.created_at.desc(), ReconciliationRun.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+@app.get("/reconciliation-runs/{run_id}", response_model=RunResponse)
+def get_run(run_id: int, db: Session = Depends(get_db)):
+    run = db.get(ReconciliationRun, run_id)
+    if run is None:
+        raise HTTPException(404, "Reconciliation run not found.")
+    return run
+
+
+@app.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse])
+def list_run_results(
+    run_id: int,
+    status: ReconciliationStatus | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    validate_pagination(skip, limit)
+    get_run(run_id, db)
+    query = db.query(ReconciliationResult).filter_by(run_id=run_id)
+    if status is not None:
+        query = query.filter_by(status=status)
+    return query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
 
 
 @app.post("/reconcile")
@@ -213,11 +280,17 @@ def reconcile(
 
 @app.get("/reconciliation-results")
 def get_reconciliation_results(db: Session = Depends(get_db)):
-    return (
-        db.query(ReconciliationResult)
+    # Keep the original endpoint limited to legacy submissions and its original fields.
+    statement = (
+        select(
+            ReconciliationResult.id,
+            ReconciliationResult.transaction_reference,
+            ReconciliationResult.status,
+        )
+        .where(ReconciliationResult.run_id.is_(None))
         .order_by(ReconciliationResult.id.desc())
-        .all()
     )
+    return db.execute(statement).mappings().all()
     
 
 MAX_CSV_BYTES = 5 * 1024 * 1024

@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from backend import main
 from backend.main import app, get_db
-from backend.models import Base, ImportBatch, Transaction
+from backend.models import Base, ImportBatch, ReconciliationResult, ReconciliationRun, Transaction
 
 
 # Create an isolated, in-memory SQLite database for tests
@@ -243,6 +243,117 @@ def compare_batches(a, b):
     )
 
 
+@pytest.fixture
+def run_sources():
+    a = import_rows(
+        "OK,A,15.00,USD,SUCCESS,2026-01-02T01:00:00+05:30",
+        "AMT,A,9999999999.99,INR,SUCCESS,2026-01-01",
+        "DUP,A,20,EUR,FAILED,2026-01-02T01:00:00+05:30",
+        "DUP,A,25,GBP,PENDING,2026-01-03",
+        "ONLY_A,A,1,INR,SUCCESS,2026-01-01",
+    )
+    b = import_rows(
+        "OK,B,15.00,USD,SUCCESS,2026-01-01T19:30:00Z",
+        "AMT,B,9999999999.98,INR,SUCCESS,2026-01-01",
+        "DUP,B,30,EUR,SUCCESS,2026-01-01",
+        "DUP,B,35,EUR,SUCCESS,2026-01-02",
+    )
+    return {"source_a_batch_id": a, "source_b_batch_id": b}
+
+
+def save_run(payload):
+    response = client.post("/reconciliation-runs", json=payload)
+    assert response.status_code == 201
+    return response.json()
+
+
+def test_run_summary_and_discrepancy_snapshots(run_sources):
+    run = save_run(run_sources)
+    path = f"/reconciliation-runs/{run['id']}"
+    assert client.get(path).json() == run
+    assert run["total_references"] == 4
+    assert run["matched_count"] == 1
+    assert run["discrepancy_count"] == 3
+    assert datetime.fromisoformat(run["created_at"])
+    assert all(run[key] == value for key, value in run_sources.items())
+    results = client.get(path + "/results").json()
+    preview = compare_batches(*run_sources.values()).json()
+    assert [{"transaction_reference": r["transaction_reference"], "status": r["status"]}
+            for r in results] == preview
+    assert all(r["run_id"] == run["id"] for r in results)
+    amounts, duplicates, matched, missing = [r["details"] for r in results]
+    assert matched is None
+    assert missing["source_b_count"] == 0
+    assert missing["source_b"] == []
+    assert amounts["source_a"][0]["amount"] == "9999999999.99"
+    assert amounts["source_b"][0]["amount"] == "9999999999.98"
+    assert duplicates["source_a_count"] == duplicates["source_b_count"] == 2
+    a, b = duplicates["source_a"], duplicates["source_b"]
+    assert len({row["transaction_id"] for row in a + b}) == 4
+    assert [row["amount"] for row in a + b] == ["20.00", "25.00", "30.00", "35.00"]
+    assert a[0]["transaction_date"] == "2026-01-01T19:30:00Z"
+    assert a[0]["status"] == "FAILED"
+    assert a[1]["currency"] == "GBP"
+
+
+def test_run_history_pagination_and_filters(run_sources):
+    first = save_run(run_sources)
+    second = save_run(run_sources)
+    assert first["id"] != second["id"]
+    assert client.get("/reconciliation-runs").json() == [second, first]
+    assert client.get("/reconciliation-runs?skip=1&limit=1").json() == [first]
+    path = f"/reconciliation-runs/{first['id']}/results"
+    page = client.get(path + "?skip=1&limit=1").json()
+    assert len(page) == 1 and page[0]["status"] == "DUPLICATE_TRANSACTION"
+    assert client.get(path + "?status=DUPLICATE_TRANSACTION&limit=1").json() == page
+    assert client.get(path + "?status=STATUS_MISMATCH").json() == []
+    assert client.get(path + "?status=INVALID").status_code == 422
+    assert client.get(path + "?skip=-1").status_code == 400
+    assert client.get("/reconciliation-runs?limit=501").status_code == 400
+
+
+def test_run_rejects_invalid_sources_and_unknown_history(run_sources):
+    a = run_sources["source_a_batch_id"]
+    for b, expected in [(a, 400), (999, 404), (0, 422)]:
+        response = client.post("/reconciliation-runs", json={**run_sources, "source_b_batch_id": b})
+        assert response.status_code == expected
+    assert client.get("/reconciliation-runs").json() == []
+    assert client.get("/reconciliation-runs/999").status_code == 404
+    assert client.get("/reconciliation-runs/999/results").status_code == 404
+
+
+def test_failed_result_insert_rolls_back_only_new_run(run_sources):
+    first = save_run(run_sources)
+
+    def fail_insert(mapper, connection, target):
+        raise IntegrityError("insert result", {}, ValueError("forced failure"))
+
+    event.listen(ReconciliationResult, "after_insert", fail_insert)
+    try:
+        response = client.post("/reconciliation-runs", json=run_sources)
+    finally:
+        event.remove(ReconciliationResult, "after_insert", fail_insert)
+    assert response.status_code == 500
+    with TestingSessionLocal() as db:
+        assert db.query(ReconciliationRun).one().id == first["id"]
+        assert db.query(ReconciliationResult).count() == 4
+        assert db.query(ReconciliationResult).filter_by(run_id=first["id"]).count() == 4
+
+
+def test_legacy_history_and_preview_stay_separate(run_sources):
+    legacy = {"transaction_reference": "OLD", "status": "SUCCESS", "amount": "12.50"}
+    result = client.post("/reconcile", json={"source_a": [legacy], "source_b": []})
+    assert result.json() == [{"transaction_reference": "OLD", "status": "MISSING_IN_SOURCE_B"}]
+    with TestingSessionLocal() as db:
+        row = db.query(ReconciliationResult).one()
+        assert row.run_id is None and row.details is None
+        expected = [{"id": row.id, **result.json()[0]}]
+    assert compare_batches(*run_sources.values()).status_code == 200
+    assert client.get("/reconciliation-runs").json() == []
+    save_run(run_sources)
+    assert client.get("/reconciliation-results").json() == expected
+
+
 def test_import_batches_newest_first_and_pagination(valid_csv):
     assert client.get("/import-batches").json() == []
     ids = []
@@ -312,6 +423,12 @@ def test_batch_discrepancies_preserve_selected_source_order():
         ("ONLY_B", "MISSING_IN_SOURCE_A"),
         ("STATUS", "STATUS_MISMATCH"),
     ]
+    run = save_run({"source_a_batch_id": a, "source_b_batch_id": b})
+    assert run["discrepancy_count"] == run["total_references"] == 7
+    saved = client.get(f"/reconciliation-runs/{run['id']}/results").json()
+    assert [{"transaction_reference": r["transaction_reference"], "status": r["status"]}
+            for r in saved] == response.json()
+    assert all(r["details"] is not None for r in saved)
 
 
 @pytest.mark.parametrize("a,b", [(0, 1), (1, -1), (True, 2), (1, None)])

@@ -61,13 +61,49 @@ class BatchReconciliationRequest(BaseModel):
     source_b_batch_id: int = Field(gt=0, strict=True)
 
 
+ReconciliationStatus = Literal[
+    "MATCHED", "DUPLICATE_TRANSACTION", "MISSING_IN_SOURCE_A",
+    "MISSING_IN_SOURCE_B", "CURRENCY_MISMATCH", "AMOUNT_MISMATCH",
+    "STATUS_MISMATCH", "DATE_MISMATCH",
+]
+
+
 class ReconciliationResultResponse(BaseModel):
     transaction_reference: str
-    status: Literal[
-        "MATCHED", "DUPLICATE_TRANSACTION", "MISSING_IN_SOURCE_A",
-        "MISSING_IN_SOURCE_B", "CURRENCY_MISMATCH", "AMOUNT_MISMATCH",
-        "STATUS_MISMATCH", "DATE_MISMATCH",
-    ]
+    status: ReconciliationStatus
+
+
+class RunResponse(BatchReconciliationRequest):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    created_at: datetime
+    total_references: int
+    matched_count: int
+    discrepancy_count: int
+
+
+class TransactionSnapshot(BaseModel):
+    transaction_id: int
+    amount: Decimal
+    currency: str
+    status: str
+    transaction_date: datetime
+
+
+class DiscrepancyDetails(BaseModel):
+    source_a_count: int
+    source_b_count: int
+    source_a: list[TransactionSnapshot]
+    source_b: list[TransactionSnapshot]
+
+
+class RunResultResponse(ReconciliationResultResponse):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    run_id: int
+    details: DiscrepancyDetails | None
 
 
 class ReconciliationTransaction(BaseModel):

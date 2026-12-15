@@ -3,7 +3,7 @@ from collections import Counter
 from decimal import Decimal
 from datetime import datetime, timezone
 
-def normalize_date(value):
+def as_utc(value):
     if value is None:
         return None
 
@@ -15,9 +15,26 @@ def normalize_date(value):
     else:
         value = value.astimezone(timezone.utc)
 
-    return value.date()
+    return value
 
-def reconcile_transactions(source_a, source_b):
+
+def normalize_date(value):
+    timestamp = as_utc(value)
+    return timestamp.date() if timestamp is not None else None
+
+
+def snapshot(record):
+    # JSON numbers cannot reliably preserve fixed-point monetary values.
+    return {
+        "transaction_id": record["transaction_id"],
+        "amount": str(record["amount"]),
+        "currency": record["currency"],
+        "status": record["status"],
+        "transaction_date": as_utc(record["transaction_date"]).isoformat(),
+    }
+
+
+def reconcile_transactions(source_a, source_b, *, include_details=False):
     results = []
 
     # Step 1: Count transaction references
@@ -80,9 +97,14 @@ def reconcile_transactions(source_a, source_b):
                 status = "MATCHED"
 
         # Step 5: Save the result
-        results.append({
-            "transaction_reference": reference,
-            "status": status,
-        })
+        result = {"transaction_reference": reference, "status": status}
+        if include_details and status != "MATCHED":
+            result["details"] = {
+                "source_a_count": len(records_a),
+                "source_b_count": len(records_b),
+                "source_a": [snapshot(record) for record in records_a],
+                "source_b": [snapshot(record) for record in records_b],
+            }
+        results.append(result)
 
     return results
