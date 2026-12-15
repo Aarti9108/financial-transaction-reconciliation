@@ -1,7 +1,21 @@
 
 from collections import Counter
 from decimal import Decimal
+from datetime import datetime, timezone
 
+def normalize_date(value):
+    if value is None:
+        return None
+
+    if isinstance(value, str):
+        value = datetime.fromisoformat(value)
+
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    else:
+        value = value.astimezone(timezone.utc)
+
+    return value.date()
 
 def reconcile_transactions(source_a, source_b):
     results = []
@@ -47,19 +61,20 @@ def reconcile_transactions(source_a, source_b):
             txn_a = records_a[0]
             txn_b = records_b[0]
 
-            if Decimal(str(txn_a["amount"])) != Decimal(str(txn_b["amount"])):
-                status = "AMOUNT_MISMATCH"
+            if txn_a.get("currency", "INR") != txn_b.get("currency", "INR"):
+                status = "CURRENCY_MISMATCH"
+
+            elif Decimal(str(txn_a["amount"])) != Decimal(str(txn_b["amount"])):
+                 status = "AMOUNT_MISMATCH"
 
             elif txn_a["status"] != txn_b["status"]:
                 status = "STATUS_MISMATCH"
 
             elif (
-                txn_a.get("transaction_date") is not None
-                and txn_b.get("transaction_date") is not None
-                and str(txn_a["transaction_date"])[:10]
-                != str(txn_b["transaction_date"])[:10]
+                normalize_date(txn_a.get("transaction_date"))
+                != normalize_date(txn_b.get("transaction_date"))
             ):
-             status = "DATE_MISMATCH"
+              status = "DATE_MISMATCH"
 
             else:
                 status = "MATCHED"

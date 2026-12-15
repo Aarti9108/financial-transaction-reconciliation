@@ -55,6 +55,9 @@ class ReconciliationTransaction(BaseModel):
         max_digits=12,
         decimal_places=2
     )
+    
+    currency: Literal["INR", "USD", "EUR", "GBP"] = "INR"
+    
     status: Literal["SUCCESS", "FAILED", "PENDING"]
 
     transaction_date: datetime | None = None
@@ -71,7 +74,7 @@ class ReconciliationTransaction(BaseModel):
 
         return value
 
-    @field_validator("status", mode="before")
+    @field_validator("status", "currency", mode="before")
     @classmethod
     def normalize_status(cls, value: str) -> str:
         if isinstance(value, str):
