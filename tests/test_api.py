@@ -1,5 +1,7 @@
 import csv
 import hashlib
+import io
+import json
 from datetime import datetime
 from decimal import Decimal
 
@@ -352,6 +354,177 @@ def test_legacy_history_and_preview_stay_separate(run_sources):
     assert client.get("/reconciliation-runs").json() == []
     save_run(run_sources)
     assert client.get("/reconciliation-results").json() == expected
+
+
+def test_empty_analytics_exclude_legacy_results():
+    for legacy in (False, True):
+        if legacy:
+            row = {"transaction_reference": "OLD", "amount": "1.00", "status": "SUCCESS"}
+            assert client.post("/reconcile", json={"source_a": [row], "source_b": []}).status_code == 200
+        assert client.get("/analytics/summary").json() == {
+            "total_transactions": 0, "total_import_batches": 0, "total_reconciliation_runs": 0,
+            "latest_run": None, "match_rate": 0, "discrepancy_rate": 0,
+        }
+        assert client.get("/analytics/trends").json() == []
+        assert client.get("/analytics/transactions").json() == []
+
+
+def test_summary_counts_stored_rows_and_uses_only_latest_run(run_sources):
+    save_run(run_sources)
+    save_run(run_sources)
+    latest = save_run({
+        "source_a_batch_id": import_rows("SAME,A,10,USD,SUCCESS,2026-01-01"),
+        "source_b_batch_id": import_rows("SAME,B,10,USD,SUCCESS,2026-01-01"),
+    })
+    assert client.get("/analytics/summary").json() == {
+        "total_transactions": 11, "total_import_batches": 4, "total_reconciliation_runs": 3,
+        "latest_run": latest, "match_rate": 100, "discrepancy_rate": 0,
+    }
+
+
+def test_run_analytics_counts_references_and_source_rows(run_sources):
+    run = save_run(run_sources)
+    save_run(run_sources)
+    data = client.get(f"/analytics/runs/{run['id']}").json()
+    assert data["total_references"] == 4
+    assert (data["matched_count"], data["unmatched_count"]) == (1, 3)
+    assert (data["match_rate"], data["discrepancy_rate"]) == (25, 75)
+    assert data["discrepancy_distribution"] == {
+        "AMOUNT_MISMATCH": 1, "DUPLICATE_TRANSACTION": 1, "MISSING_IN_SOURCE_B": 1,
+    }
+    assert data["source_a"] == {
+        "batch_id": run_sources["source_a_batch_id"], "transaction_count": 5,
+        "distinct_references": 4, "duplicate_rows": 1, "missing_references": 0,
+    }
+    assert data["source_b"] == {
+        "batch_id": run_sources["source_b_batch_id"], "transaction_count": 4,
+        "distinct_references": 3, "duplicate_rows": 1, "missing_references": 1,
+    }
+
+
+def test_trends_utc_boundaries_and_weighted_rates(run_sources):
+    runs = [save_run(run_sources), save_run({
+        "source_a_batch_id": import_rows("S,A,1,INR,SUCCESS,2026-01-01"),
+        "source_b_batch_id": import_rows("S,B,1,INR,SUCCESS,2026-01-01"),
+    }), save_run(run_sources)]
+    with TestingSessionLocal() as db:
+        for run, instant in zip(runs, ["2026-01-01T00:00:00", "2026-01-01T23:59:59.999999", "2026-01-02T00:00:00"]):
+            db.get(ReconciliationRun, run["id"]).created_at = datetime.fromisoformat(instant)
+        db.commit()
+    path = "/analytics/trends"
+    days = client.get(path).json()
+    assert len(days) == 2
+    assert days[0] == {
+        "day": "2026-01-01", "run_count": 2, "reference_checks": 5,
+        "matched_count": 2, "discrepancy_count": 3, "match_rate": 40, "discrepancy_rate": 60,
+    }
+    assert days[1]["match_rate"] == 25
+    assert client.get(path + "?start_date=2026-01-01&end_date=2026-01-01").json() == days[:1]
+    assert client.get(path + "?start_date=2026-01-02").json() == days[1:]
+    assert client.get(path + "?end_date=2025-12-31").json() == []
+    assert client.get(path + "?skip=1&limit=1").json() == days[1:]
+
+
+def test_zero_reference_rates_and_header_only_export():
+    with TestingSessionLocal() as db:
+        for name in ("a", "b"):
+            db.add(ImportBatch(filename=name, file_hash=name * 64, transaction_count=0))
+        db.flush()
+        db.add(ReconciliationRun(source_a_batch_id=1, source_b_batch_id=2,
+                                 total_references=0, matched_count=0, discrepancy_count=0))
+        db.commit()
+    for data in [client.get("/analytics/summary").json(), client.get("/analytics/runs/1").json(),
+                 client.get("/analytics/trends").json()[0]]:
+        assert data["match_rate"] == data["discrepancy_rate"] == 0
+    assert client.get("/reconciliation-runs/1/export").text.splitlines() == [
+        '"run_id","transaction_reference","status","details"'
+    ]
+
+
+def test_transaction_analytics_exact_currency_groups_and_filters():
+    import_rows(
+        "ONE,A,9999999999.99,INR,SUCCESS,2026-01-01",
+        "TWO,A,0.02,INR,SUCCESS,2026-01-01",
+        "THREE,A,2.50,USD,SUCCESS,2026-01-01",
+        "FOUR,A,1.10,INR,FAILED,2026-01-01",
+    )
+    assert client.post("/transactions", json={
+        "transaction_reference": "MANUAL", "source": "B", "amount": "12.30",
+        "currency": "INR", "status": "SUCCESS", "transaction_date": "2026-01-02",
+    }).status_code == 201
+    path = "/analytics/transactions"
+    rows = client.get(path).json()
+    assert [(r["source"], r["status"], r["currency"], r["transaction_count"], r["total_amount"])
+            for r in rows] == [
+        ("A", "FAILED", "INR", 1, "1.10"), ("A", "SUCCESS", "INR", 2, "10000000000.01"),
+        ("A", "SUCCESS", "USD", 1, "2.50"), ("B", "SUCCESS", "INR", 1, "12.30"),
+    ]
+    assert client.get(path + "?source=A&status=SUCCESS&currency=INR").json() == rows[1:2]
+    assert client.get(path + "?skip=1&limit=2").json() == rows[1:3]
+    assert client.get(path + "?currency=EUR").json() == []
+    assert client.get("/analytics/summary").json()["total_transactions"] == 5
+
+
+@pytest.mark.parametrize("url,code", [
+    ("/analytics/trends?start_date=2026-02-01&end_date=2026-01-01", 400),
+    ("/analytics/trends?end_date=bad", 422),
+    ("/analytics/trends?limit=501", 400),
+    ("/analytics/transactions?skip=-1", 400),
+    ("/analytics/transactions?source=%20", 422),
+    ("/analytics/transactions?currency=XXX", 422),
+    ("/analytics/transactions?status=BAD", 422),
+    ("/analytics/runs/999", 404),
+    ("/reconciliation-runs/999/export", 404),
+    ("/reconciliation-runs/999/export?status=UNKNOWN", 422),
+])
+def test_analytics_invalid_requests(url, code):
+    assert client.get(url).status_code == code
+
+
+def test_csv_report_details_and_filter(run_sources):
+    run = save_run(run_sources)
+    save_run(run_sources)
+    path = f"/reconciliation-runs/{run['id']}/export"
+    report = client.get(path)
+    assert report.status_code == 200
+    assert report.headers["content-type"].startswith("text/csv")
+    assert f'reconciliation-{run["id"]}.csv' in report.headers["content-disposition"]
+    rows = list(csv.DictReader(io.StringIO(report.text)))
+    assert len(rows) == 4
+    assert all(row["run_id"] == str(run["id"]) for row in rows)
+    assert rows[2]["details"] == ""
+    assert json.loads(rows[0]["details"])["source_a"][0]["amount"] == "9999999999.99"
+    assert len(json.loads(rows[1]["details"])["source_b"]) == 2
+    filtered = client.get(path + "?status=DUPLICATE_TRANSACTION")
+    assert list(csv.DictReader(io.StringIO(filtered.text))) == rows[1:2]
+    assert len(client.get(path + "?status=DATE_MISMATCH").text.splitlines()) == 1
+
+
+def test_csv_report_streams_every_row_across_chunks():
+    rows = [f"ROW{i:04},A,10,INR,SUCCESS,2026-01-01" for i in range(600)]
+    run = save_run({
+        "source_a_batch_id": import_rows(*rows),
+        "source_b_batch_id": import_rows("EXTRA,B,1,USD,SUCCESS,2026-01-01"),
+    })
+    report = client.get(f"/reconciliation-runs/{run['id']}/export")
+    assert len(report.content) > 65536
+    exported = list(csv.DictReader(io.StringIO(report.text)))
+    assert [r["transaction_reference"] for r in exported] == [
+        "EXTRA", *[f"ROW{i:04}" for i in range(600)]
+    ]
+
+
+def test_csv_report_neutralizes_formulas_and_quotes_fields(run_sources):
+    run = save_run(run_sources)
+    references = ["=1+1", "+2", "-3", "@A1", "  =1", "\ttext", "\rtext", "\ntext", "\ufeff=1"]
+    safe = 'ordinary,"quoted"\nreference'
+    with TestingSessionLocal() as db:
+        for ref in references + [safe]:
+            db.add(ReconciliationResult(run_id=run["id"], transaction_reference=ref, status="MATCHED"))
+        db.commit()
+    report = client.get(f"/reconciliation-runs/{run['id']}/export?status=MATCHED")
+    rows = list(csv.DictReader(io.StringIO(report.text, newline="")))
+    assert [r["transaction_reference"] for r in rows] == ["OK", *["'" + ref for ref in references], safe]
 
 
 def test_import_batches_newest_first_and_pagination(valid_csv):

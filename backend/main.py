@@ -1,18 +1,25 @@
 import csv
 import hashlib
 import io
-from datetime import timezone
+from datetime import date, timezone
+from typing import Literal
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
+from fastapi.responses import StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
+from backend import analytics
 from backend.database import SessionLocal
 from backend.models import ImportBatch, Transaction, ReconciliationResult, ReconciliationRun
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
     BatchReconciliationRequest,
+    DailyTrend,
+    DashboardSummary,
+    RunAnalytics,
+    TransactionGroup,
     ImportBatchResponse,
     ReconciliationResultResponse,
     ReconciliationStatus,
@@ -239,6 +246,62 @@ def list_run_results(
     if status is not None:
         query = query.filter_by(status=status)
     return query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
+
+
+@app.get("/analytics/summary", response_model=DashboardSummary)
+def dashboard_summary(db: Session = Depends(get_db)):
+    """Rates are percentages of references in the latest saved run only."""
+    return analytics.dashboard(db)
+
+
+@app.get("/analytics/runs/{run_id}", response_model=RunAnalytics)
+def run_analytics(run_id: int, db: Session = Depends(get_db)):
+    """Duplicate rows count occurrences beyond the first in each source batch."""
+    return analytics.run_statistics(db, get_run(run_id, db))
+
+
+@app.get("/analytics/trends", response_model=list[DailyTrend])
+def reconciliation_trends(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    """Daily run activity, inclusive UTC dates. Repeated runs count as additional checks."""
+    validate_pagination(skip, limit)
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(400, "start_date cannot be after end_date.")
+    return analytics.daily_trends(db, start_date, end_date, skip, limit)
+
+
+@app.get("/analytics/transactions", response_model=list[TransactionGroup])
+def transaction_analytics(
+    source: str | None = Query(None, min_length=1, max_length=50, pattern=r"\S"),
+    status: Literal["SUCCESS", "PENDING", "FAILED"] | None = None,
+    currency: Literal["INR", "USD", "EUR", "GBP"] | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    """One row per source, transaction status and currency, including manual entries."""
+    validate_pagination(skip, limit)
+    return analytics.transaction_groups(db, skip, limit, source, status, currency)
+
+
+@app.get(
+    "/reconciliation-runs/{run_id}/export",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
+)
+def export_run(run_id: int, status: ReconciliationStatus | None = None, db: Session = Depends(get_db)):
+    """Download all matching results. The details column contains JSON snapshots."""
+    get_run(run_id, db)
+    return StreamingResponse(
+        analytics.export_results(db, run_id, status),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="reconciliation-{run_id}.csv"'},
+    )
 
 
 @app.post("/reconcile")

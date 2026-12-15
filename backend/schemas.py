@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 from typing import Literal
 
@@ -104,6 +104,52 @@ class RunResultResponse(ReconciliationResultResponse):
     id: int
     run_id: int
     details: DiscrepancyDetails | None
+
+
+class ReconciliationRates(BaseModel):
+    match_rate: float
+    discrepancy_rate: float
+
+
+class DashboardSummary(ReconciliationRates):
+    total_transactions: int
+    total_import_batches: int
+    total_reconciliation_runs: int
+    latest_run: RunResponse | None
+
+
+class SourceStatistics(BaseModel):
+    batch_id: int
+    transaction_count: int
+    distinct_references: int
+    duplicate_rows: int
+    missing_references: int
+
+
+class RunAnalytics(ReconciliationRates):
+    run_id: int
+    total_references: int
+    matched_count: int
+    unmatched_count: int
+    discrepancy_distribution: dict[ReconciliationStatus, int]
+    source_a: SourceStatistics
+    source_b: SourceStatistics
+
+
+class DailyTrend(ReconciliationRates):
+    day: date
+    run_count: int
+    reference_checks: int
+    matched_count: int
+    discrepancy_count: int
+
+
+class TransactionGroup(BaseModel):
+    source: str
+    status: str
+    currency: str
+    transaction_count: int
+    total_amount: Decimal
 
 
 class ReconciliationTransaction(BaseModel):
