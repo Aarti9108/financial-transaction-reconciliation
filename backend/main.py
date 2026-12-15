@@ -1,3 +1,9 @@
+import csv
+import io
+from decimal import Decimal
+from datetime import datetime
+
+from fastapi import UploadFile, File
 
 from fastapi import FastAPI, Depends, HTTPException
 from sqlalchemy.orm import Session
@@ -58,9 +64,56 @@ def create_transaction(
         )
 
 
+
 @app.get("/transactions", response_model=list[TransactionResponse])
-def get_transactions(db: Session = Depends(get_db)):
-    return db.query(Transaction).order_by(Transaction.id.desc()).all()
+def get_transactions(
+    skip: int = 0,
+    limit: int = 100,
+    reference: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    db: Session = Depends(get_db)
+):
+    if skip < 0:
+        raise HTTPException(
+            status_code=400,
+            detail="Skip cannot be negative"
+        )
+
+    if limit < 1 or limit > 500:
+        raise HTTPException(
+            status_code=400,
+            detail="Limit must be between 1 and 500"
+        )
+
+    query = db.query(Transaction)
+
+    if reference:
+        query = query.filter(
+            Transaction.transaction_reference.ilike(f"%{reference.strip()}%")
+        )
+
+    if status:
+        normalized_status = status.strip().upper()
+        if normalized_status not in {"SUCCESS", "FAILED", "PENDING"}:
+            raise HTTPException(
+                status_code=400,
+                detail="Invalid status. Use SUCCESS, FAILED, or PENDING."
+            )
+        query = query.filter(Transaction.status == normalized_status)
+
+    if source:
+        query = query.filter(
+            Transaction.source.ilike(f"%{source.strip()}%")
+        )
+
+    return (
+        query.order_by(Transaction.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
 
 @app.post("/reconcile")
 def reconcile(
@@ -106,3 +159,113 @@ def get_reconciliation_results(db: Session = Depends(get_db)):
         .order_by(ReconciliationResult.id.desc())
         .all()
     )
+    
+
+@app.post("/transactions/import-csv")
+async def import_transactions_csv(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db)
+):
+    if not file.filename or not file.filename.lower().endswith(".csv"):
+        raise HTTPException(
+            status_code=400,
+            detail="Please upload a CSV file."
+        )
+
+    try:
+        contents = await file.read()
+
+        if len(contents) > 5 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="File size must not exceed 5 MB."
+            )
+
+        text_content = contents.decode("utf-8-sig")
+        reader = csv.DictReader(io.StringIO(text_content))
+
+        required_columns = {
+            "transaction_reference",
+            "source",
+            "amount",
+            "currency",
+            "status",
+            "transaction_date",
+        }
+
+        if not reader.fieldnames or not required_columns.issubset(
+            set(reader.fieldnames)
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "message": "CSV contains missing required columns.",
+                    "required_columns": sorted(required_columns),
+                }
+            )
+
+        transactions = []
+        errors = []
+
+        for row_number, row in enumerate(reader, start=2):
+            try:
+                transaction = TransactionCreate.model_validate({
+                    "transaction_reference": row["transaction_reference"],
+                    "source": row["source"],
+                    "amount": row["amount"],
+                    "currency": row["currency"],
+                    "status": row["status"],
+                    "transaction_date": row["transaction_date"],
+                })
+
+                transactions.append(
+                    Transaction(**transaction.model_dump())
+                )
+
+            except (ValueError, TypeError, KeyError) as exc:
+                errors.append({
+                    "row": row_number,
+                    "error": str(exc),
+                })
+
+        if errors:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "message": "CSV validation failed. No transactions imported.",
+                    "errors": errors,
+                }
+            )
+
+        if not transactions:
+            raise HTTPException(
+                status_code=400,
+                detail="The CSV contains no transactions."
+            )
+
+        db.add_all(transactions)
+        db.commit()
+
+        return {
+            "message": "CSV imported successfully.",
+            "imported_count": len(transactions),
+        }
+
+    except HTTPException:
+        raise
+
+    except UnicodeDecodeError:
+        raise HTTPException(
+            status_code=400,
+            detail="CSV must use UTF-8 encoding."
+        )
+
+    except SQLAlchemyError:
+        db.rollback()
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to import transactions."
+        )
+
+    finally:
+        await file.close()
