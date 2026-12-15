@@ -1,23 +1,19 @@
 import csv
 import io
-from decimal import Decimal
-from datetime import datetime
 
-from fastapi import UploadFile, File
-
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import SQLAlchemyError
-from backend.reconciliation import reconcile_transactions
-from fastapi import Body
 
 from backend.database import SessionLocal
 from backend.models import Transaction, ReconciliationResult
+from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
     TransactionCreate,
     TransactionResponse,
     ReconciliationRequest,
 )
+from sqlalchemy import text
 
 app = FastAPI(
     title="Financial Reconciliation System",
@@ -40,8 +36,16 @@ def home():
 
 
 @app.get("/health")
-def health_check():
-    return {"status": "healthy"}
+def health_check(db: Session = Depends(get_db)):
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "healthy"}
+
+    except SQLAlchemyError:
+        raise HTTPException(
+            status_code=503,
+            detail="Database connection unavailable."
+        )
 
 
 @app.post("/transactions", response_model=TransactionResponse, status_code=201)
@@ -162,7 +166,7 @@ def get_reconciliation_results(db: Session = Depends(get_db)):
     
 
 @app.post("/transactions/import-csv")
-async def import_transactions_csv(
+def import_transactions_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
 ):
@@ -173,7 +177,7 @@ async def import_transactions_csv(
         )
 
     try:
-        contents = await file.read()
+        contents = file.file.read(5 * 1024 * 1024 + 1)
 
         if len(contents) > 5 * 1024 * 1024:
             raise HTTPException(
@@ -268,4 +272,4 @@ async def import_transactions_csv(
         )
 
     finally:
-        await file.close()
+      file.file.close()
