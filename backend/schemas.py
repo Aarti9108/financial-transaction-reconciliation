@@ -41,9 +41,34 @@ class TransactionCreate(BaseModel):
 
 class TransactionResponse(TransactionCreate):
     id: int
+    batch_id: int | None = None
     created_at: datetime | None = None
 
     model_config = ConfigDict(from_attributes=True)
+
+
+class ImportBatchResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    filename: str
+    transaction_count: int
+    created_at: datetime | None
+
+
+class BatchReconciliationRequest(BaseModel):
+    source_a_batch_id: int = Field(gt=0, strict=True)
+    source_b_batch_id: int = Field(gt=0, strict=True)
+
+
+class ReconciliationResultResponse(BaseModel):
+    transaction_reference: str
+    status: Literal[
+        "MATCHED", "DUPLICATE_TRANSACTION", "MISSING_IN_SOURCE_A",
+        "MISSING_IN_SOURCE_B", "CURRENCY_MISMATCH", "AMOUNT_MISMATCH",
+        "STATUS_MISMATCH", "DATE_MISMATCH",
+    ]
+
 
 class ReconciliationTransaction(BaseModel):
     transaction_reference: str = Field(

@@ -1,8 +1,10 @@
 import csv
 import hashlib
 import io
+from datetime import timezone
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
@@ -10,11 +12,13 @@ from backend.database import SessionLocal
 from backend.models import ImportBatch, Transaction, ReconciliationResult
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
+    BatchReconciliationRequest,
+    ImportBatchResponse,
+    ReconciliationResultResponse,
     TransactionCreate,
     TransactionResponse,
     ReconciliationRequest,
 )
-from sqlalchemy import text
 
 app = FastAPI(
     title="Financial Reconciliation System",
@@ -70,15 +74,7 @@ def create_transaction(
 
 
 
-@app.get("/transactions", response_model=list[TransactionResponse])
-def get_transactions(
-    skip: int = 0,
-    limit: int = 100,
-    reference: str | None = None,
-    status: str | None = None,
-    source: str | None = None,
-    db: Session = Depends(get_db)
-):
+def validate_pagination(skip: int, limit: int) -> None:
     if skip < 0:
         raise HTTPException(
             status_code=400,
@@ -91,6 +87,29 @@ def get_transactions(
             detail="Limit must be between 1 and 500"
         )
 
+
+@app.get("/import-batches", response_model=list[ImportBatchResponse])
+def get_import_batches(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    validate_pagination(skip, limit)
+    return (
+        db.query(ImportBatch)
+        .order_by(ImportBatch.created_at.desc().nulls_last(), ImportBatch.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+@app.get("/transactions", response_model=list[TransactionResponse])
+def get_transactions(
+    skip: int = 0,
+    limit: int = 100,
+    reference: str | None = None,
+    status: str | None = None,
+    source: str | None = None,
+    db: Session = Depends(get_db)
+):
+    validate_pagination(skip, limit)
     query = db.query(Transaction)
 
     if reference:
@@ -118,6 +137,41 @@ def get_transactions(
         .limit(limit)
         .all()
     )
+
+
+@app.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
+def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+    a, b = request.source_a_batch_id, request.source_b_batch_id
+    if a == b:
+        raise HTTPException(400, "Select two different import batches.")
+
+    # An outer join distinguishes an empty batch from a missing batch in one read.
+    statement = (
+        select(
+            ImportBatch.id.label("batch_id"),
+            Transaction.transaction_reference,
+            Transaction.amount,
+            Transaction.currency,
+            Transaction.status,
+            Transaction.transaction_date,
+        )
+        .outerjoin(Transaction, Transaction.batch_id == ImportBatch.id)
+        .where(ImportBatch.id.in_([a, b]))
+    )
+    batches = {}
+    for row in db.execute(statement).mappings():
+        records = batches.setdefault(row["batch_id"], [])
+        if row["transaction_reference"] is not None:
+            records.append(row)
+
+    for batch_id in (a, b):
+        if batch_id not in batches:
+            raise HTTPException(404, f"Import batch {batch_id} does not exist.")
+    for batch_id in (a, b):
+        if not batches[batch_id]:
+            raise HTTPException(400, f"Import batch {batch_id} is empty.")
+
+    return reconcile_transactions(batches[a], batches[b])
 
 
 @app.post("/reconcile")
@@ -259,6 +313,9 @@ def import_transactions_csv(
                 continue
 
             if not total_errors:
+                # SQLite drops offsets on storage. Preserve the instant as UTC.
+                if transaction.transaction_date.tzinfo is not None:
+                    transaction.transaction_date = transaction.transaction_date.astimezone(timezone.utc)
                 transactions.append(Transaction(**transaction.model_dump()))
 
         if errors:

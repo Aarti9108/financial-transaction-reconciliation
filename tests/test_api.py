@@ -84,6 +84,7 @@ def test_create_transaction():
 
     data = response.json()
     assert data["transaction_reference"] == "API001"
+    assert data["batch_id"] is None
     assert data["source"] == "BANK_A"
     assert Decimal(data["amount"]) == Decimal("1500.00")
     assert data["status"] == "SUCCESS"
@@ -226,6 +227,111 @@ def upload_csv(contents, filename="transactions.csv"):
         "/transactions/import-csv",
         files={"file": (filename, contents, "text/csv")},
     )
+
+
+def import_rows(*rows):
+    header = "transaction_reference,source,amount,currency,status,transaction_date"
+    response = upload_csv("\n".join((header, *rows)).encode())
+    assert response.status_code == 200
+    return response.json()["batch_id"]
+
+
+def compare_batches(a, b):
+    return client.post(
+        "/reconcile/batches",
+        json={"source_a_batch_id": a, "source_b_batch_id": b},
+    )
+
+
+def test_import_batches_newest_first_and_pagination(valid_csv):
+    assert client.get("/import-batches").json() == []
+    ids = []
+    for i in range(3):
+        response = upload_csv(valid_csv.replace(b"CSV", f"B{i}".encode()), f"{i}.csv")
+        ids.append(response.json()["batch_id"])
+    batches = client.get("/import-batches").json()
+    assert [batch["id"] for batch in batches] == ids[::-1]
+    assert batches[0]["filename"] == "2.csv"
+    assert batches[0]["transaction_count"] == 2
+    assert datetime.fromisoformat(batches[0]["created_at"])
+    assert "file_hash" not in batches[0]
+    assert client.get("/import-batches?skip=1&limit=1").json() == batches[1:2]
+    assert client.get("/import-batches?skip=3").json() == []
+
+
+@pytest.mark.parametrize("query", ["skip=-1", "limit=0", "limit=501"])
+def test_import_batch_invalid_pagination(query):
+    assert client.get(f"/import-batches?{query}").status_code == 400
+
+
+def test_batch_comparison_is_read_only_and_uses_utc_dates():
+    a = import_rows("REF,A,9999999999.99,USD,SUCCESS,2026-01-02T01:00:00+05:30")
+    b = import_rows("REF,B,9999999999.99,USD,SUCCESS,2026-01-01T19:30:00Z")
+    import_rows("IGNORE,C,12.00,EUR,FAILED,2026-01-01T00:00:00Z")
+    before = client.get("/transactions").json()
+    assert {t["batch_id"] for t in before if t["transaction_reference"] == "REF"} == {a, b}
+    assert client.post("/reconcile", json={
+        "source_a": [{"transaction_reference": "OLD", "amount": "1", "status": "SUCCESS"}],
+        "source_b": [],
+    }).status_code == 200
+    history = client.get("/reconciliation-results").json()
+    assert len(history) == 1
+    for _ in range(2):
+        response = compare_batches(a, b)
+        assert response.status_code == 200
+        assert response.json() == [{"transaction_reference": "REF", "status": "MATCHED"}]
+    assert client.get("/reconciliation-results").json() == history
+    assert client.get("/transactions").json() == before
+
+
+def test_batch_discrepancies_preserve_selected_source_order():
+    b = import_rows(
+        "AMT,B,9999999999.98,INR,SUCCESS,2026-01-01",
+        "CUR,B,10,EUR,SUCCESS,2026-01-01",
+        "DATE,B,10,INR,SUCCESS,2026-01-02",
+        "ONLY_B,B,10,INR,SUCCESS,2026-01-01",
+        "STATUS,B,10,INR,FAILED,2026-01-01",
+    )
+    a = import_rows(
+        "AMT,A,9999999999.99,INR,SUCCESS,2026-01-01",
+        "CUR,A,10,USD,SUCCESS,2026-01-01",
+        "DATE,A,10,INR,SUCCESS,2026-01-01",
+        "DUP,A,10,INR,SUCCESS,2026-01-01",
+        "DUP,A,10,INR,SUCCESS,2026-01-01",
+        "ONLY_A,A,10,INR,SUCCESS,2026-01-01",
+        "STATUS,A,10,INR,SUCCESS,2026-01-01",
+    )
+    response = compare_batches(a, b)
+    assert response.status_code == 200
+    assert [(r["transaction_reference"], r["status"]) for r in response.json()] == [
+        ("AMT", "AMOUNT_MISMATCH"),
+        ("CUR", "CURRENCY_MISMATCH"),
+        ("DATE", "DATE_MISMATCH"),
+        ("DUP", "DUPLICATE_TRANSACTION"),
+        ("ONLY_A", "MISSING_IN_SOURCE_B"),
+        ("ONLY_B", "MISSING_IN_SOURCE_A"),
+        ("STATUS", "STATUS_MISMATCH"),
+    ]
+
+
+@pytest.mark.parametrize("a,b", [(0, 1), (1, -1), (True, 2), (1, None)])
+def test_batch_ids_must_be_positive_integers(a, b):
+    assert compare_batches(a, b).status_code == 422
+
+
+def test_batch_selection_errors(valid_csv):
+    batch_id = upload_csv(valid_csv).json()["batch_id"]
+    with TestingSessionLocal() as db:
+        empty = ImportBatch(filename="empty.csv", file_hash="0" * 64, transaction_count=0)
+        db.add(empty)
+        db.commit()
+        empty_id = empty.id
+    assert compare_batches(batch_id, batch_id).status_code == 400
+    for a, b in [(batch_id, empty_id), (empty_id, batch_id)]:
+        assert compare_batches(a, b).status_code == 400
+    assert compare_batches(batch_id, 999).status_code == 404
+    assert compare_batches(999, batch_id).status_code == 404
+    assert compare_batches(999, 1000).status_code == 404
 
 
 def assert_no_imports():
