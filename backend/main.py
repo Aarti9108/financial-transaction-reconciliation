@@ -1,12 +1,13 @@
 import csv
+import hashlib
 import io
 
 from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
 from sqlalchemy.orm import Session
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from backend.database import SessionLocal
-from backend.models import Transaction, ReconciliationResult
+from backend.models import ImportBatch, Transaction, ReconciliationResult
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
     TransactionCreate,
@@ -165,6 +166,20 @@ def get_reconciliation_results(db: Session = Depends(get_db)):
     )
     
 
+MAX_CSV_BYTES = 5 * 1024 * 1024
+MAX_CSV_ROWS = 10_000
+MAX_CSV_COLUMNS = 50
+MAX_CSV_ERRORS = 50
+
+
+def reject_existing_import(db: Session, file_hash: str) -> None:
+    existing = db.query(ImportBatch.id).filter_by(file_hash=file_hash).first()
+    # End the read transaction before spending time validating the file.
+    db.rollback()
+    if existing is not None:
+        raise HTTPException(409, "This CSV file has already been imported.")
+
+
 @app.post("/transactions/import-csv")
 def import_transactions_csv(
     file: UploadFile = File(...),
@@ -177,16 +192,24 @@ def import_transactions_csv(
         )
 
     try:
-        contents = file.file.read(5 * 1024 * 1024 + 1)
+        contents = file.file.read(MAX_CSV_BYTES + 1)
 
-        if len(contents) > 5 * 1024 * 1024:
+        if len(contents) > MAX_CSV_BYTES:
             raise HTTPException(
                 status_code=413,
                 detail="File size must not exceed 5 MB."
             )
 
+        file_hash = hashlib.sha256(contents).hexdigest()
+        reject_existing_import(db, file_hash)
+
         text_content = contents.decode("utf-8-sig")
-        reader = csv.DictReader(io.StringIO(text_content))
+        reader = csv.reader(io.StringIO(text_content, newline=""), strict=True)
+        headers = next(reader, [])
+        if len(headers) > MAX_CSV_COLUMNS:
+            raise HTTPException(400, f"CSV cannot exceed {MAX_CSV_COLUMNS} columns.")
+        if len(set(headers)) != len(headers):
+            raise HTTPException(400, "CSV contains duplicate column names.")
 
         required_columns = {
             "transaction_reference",
@@ -197,9 +220,7 @@ def import_transactions_csv(
             "transaction_date",
         }
 
-        if not reader.fieldnames or not required_columns.issubset(
-            set(reader.fieldnames)
-        ):
+        if not required_columns.issubset(headers):
             raise HTTPException(
                 status_code=400,
                 detail={
@@ -210,8 +231,17 @@ def import_transactions_csv(
 
         transactions = []
         errors = []
+        total_errors = 0
 
-        for row_number, row in enumerate(reader, start=2):
+        data_rows = (fields for fields in reader if fields)
+        for row_number, fields in enumerate(data_rows, start=2):
+            if row_number - 1 > MAX_CSV_ROWS:
+                raise HTTPException(400, f"CSV cannot exceed {MAX_CSV_ROWS} data rows.")
+            if len(fields) != len(headers):
+                raise HTTPException(
+                    400, f"CSV row {row_number} has {len(fields)} fields, expected {len(headers)}."
+                )
+            row = dict(zip(headers, fields))
             try:
                 transaction = TransactionCreate.model_validate({
                     "transaction_reference": row["transaction_reference"],
@@ -222,15 +252,14 @@ def import_transactions_csv(
                     "transaction_date": row["transaction_date"],
                 })
 
-                transactions.append(
-                    Transaction(**transaction.model_dump())
-                )
+            except ValueError as exc:
+                total_errors += 1
+                if len(errors) < MAX_CSV_ERRORS:
+                    errors.append({"row": row_number, "error": str(exc)})
+                continue
 
-            except (ValueError, TypeError, KeyError) as exc:
-                errors.append({
-                    "row": row_number,
-                    "error": str(exc),
-                })
+            if not total_errors:
+                transactions.append(Transaction(**transaction.model_dump()))
 
         if errors:
             raise HTTPException(
@@ -238,6 +267,7 @@ def import_transactions_csv(
                 detail={
                     "message": "CSV validation failed. No transactions imported.",
                     "errors": errors,
+                    "total_errors": total_errors,
                 }
             )
 
@@ -247,16 +277,38 @@ def import_transactions_csv(
                 detail="The CSV contains no transactions."
             )
 
+        batch = ImportBatch(
+            filename=file.filename[:255],
+            file_hash=file_hash,
+            transaction_count=len(transactions),
+        )
+        db.add(batch)
+        try:
+            # The unique constraint arbitrates simultaneous uploads before any rows are linked.
+            db.flush()
+        except IntegrityError:
+            db.rollback()
+            reject_existing_import(db, file_hash)
+            raise
+
+        batch_id = batch.id
+        for transaction in transactions:
+            transaction.batch_id = batch_id
+
         db.add_all(transactions)
         db.commit()
 
         return {
             "message": "CSV imported successfully.",
             "imported_count": len(transactions),
+            "batch_id": batch_id,
         }
 
     except HTTPException:
         raise
+
+    except csv.Error:
+        raise HTTPException(400, "Malformed CSV file.")
 
     except UnicodeDecodeError:
         raise HTTPException(
@@ -272,4 +324,4 @@ def import_transactions_csv(
         )
 
     finally:
-      file.file.close()
+        file.file.close()

@@ -1,14 +1,18 @@
+import csv
+import hashlib
 from datetime import datetime
 from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from backend import main
 from backend.main import app, get_db
-from backend.models import Base
+from backend.models import Base, ImportBatch, Transaction
 
 
 # Create an isolated, in-memory SQLite database for tests
@@ -208,21 +212,160 @@ def test_get_reconciliation_results():
     assert response.json()[0]["transaction_reference"] == "MATCH003"
     assert response.json()[0]["status"] == "MATCHED"
 
-def test_import_csv_success():
-    csv_content = (
+@pytest.fixture
+def valid_csv():
+    return (
         "transaction_reference,source,amount,currency,status,transaction_date\n"
         "CSV001,BANK_A,1500.00,INR,SUCCESS,2026-12-15T10:00:00\n"
         "CSV002,BANK_B,2500.00,INR,PENDING,2026-12-15T11:00:00\n"
-    )
+    ).encode("utf-8")
 
-    response = client.post(
+
+def upload_csv(contents, filename="transactions.csv"):
+    return client.post(
         "/transactions/import-csv",
-        files={
-            "file": ("transactions.csv", csv_content, "text/csv")
-        }
+        files={"file": (filename, contents, "text/csv")},
     )
 
+
+def assert_no_imports():
+    with TestingSessionLocal() as db:
+        assert db.query(ImportBatch).count() == 0
+        assert db.query(Transaction).count() == 0
+
+
+@pytest.mark.parametrize("column", [b"amount", b"source"])
+def test_duplicate_csv_header_rejected(valid_csv, column):
+    header, row, _ = valid_csv.splitlines()
+    response = upload_csv(header + b"," + column + b"\n" + row + b",20")
+    assert response.status_code == 400
+    assert "duplicate" in response.json()["detail"]
+    assert_no_imports()
+
+
+@pytest.mark.parametrize("extra", [True, False])
+def test_malformed_row_after_valid_row(valid_csv, extra):
+    _, _, second = valid_csv.splitlines()
+    malformed = second + b",extra" if extra else second.rsplit(b",", 1)[0]
+    response = upload_csv(valid_csv.replace(second, malformed))
+    assert response.status_code == 400
+    assert "row 3" in response.json()["detail"]
+    assert_no_imports()
+
+
+def test_missing_optional_column_value_rejected(valid_csv):
+    header, row, _ = valid_csv.splitlines()
+    response = upload_csv(header + b",note\n" + row)
+    assert response.status_code == 400
+    assert_no_imports()
+
+
+@pytest.mark.parametrize(
+    "bad_row",
+    [b'"unterminated', b"x" * (csv.field_size_limit() + 1)],
+    ids=["unclosed-quote", "oversized-field"],
+)
+def test_csv_parser_error_returns_400(valid_csv, bad_row):
+    response = upload_csv(valid_csv + bad_row)
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Malformed CSV file."
+    assert_no_imports()
+
+
+@pytest.mark.parametrize("columns", [50, 51])
+def test_csv_column_limit(valid_csv, columns):
+    header, row, _ = valid_csv.splitlines()
+    additional = columns - 6
+    names = b"".join(f",optional{i}".encode() for i in range(additional))
+    response = upload_csv(header + names + b"\n" + row + b"," * additional)
+    if columns == 50:
+        assert response.status_code == 200
+    else:
+        assert response.status_code == 400
+        assert_no_imports()
+
+
+@pytest.mark.parametrize("rows", [10_000, 10_001])
+def test_csv_data_row_limit(valid_csv, rows):
+    header, row, _ = valid_csv.splitlines(keepends=True)
+    response = upload_csv(header + row * rows)
+    if rows == 10_000:
+        assert response.status_code == 200
+        assert response.json()["imported_count"] == rows
+    else:
+        assert response.status_code == 400
+        assert_no_imports()
+
+
+def test_csv_error_details_capped_but_all_invalid_rows_counted(valid_csv):
+    header, good, bad = valid_csv.splitlines(keepends=True)
+    bad = bad.replace(b"PENDING", b"INVALID")
+    response = upload_csv(header + good + bad * 52 + good + bad)
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert detail["total_errors"] == 53
+    assert [item["row"] for item in detail["errors"]] == list(range(3, 53))
+    assert_no_imports()
+
+
+def test_duplicate_skips_csv_parsing(valid_csv, monkeypatch):
+    assert upload_csv(valid_csv).status_code == 200
+
+    def unexpected_parse(*args, **kwargs):
+        pytest.fail("Duplicate content should be rejected before parsing")
+
+    monkeypatch.setattr(main.csv, "reader", unexpected_parse)
+    assert upload_csv(valid_csv, "renamed.csv").status_code == 409
+
+
+def test_csv_validation_releases_lookup_transaction(valid_csv, monkeypatch):
+    original_reader = csv.reader
+    with TestingSessionLocal() as db:
+        monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+
+        def checked_reader(*args, **kwargs):
+            assert not db.in_transaction()
+            return original_reader(*args, **kwargs)
+
+        monkeypatch.setattr(main.csv, "reader", checked_reader)
+        assert upload_csv(valid_csv).status_code == 200
+
+
+def test_unique_constraint_handles_stale_duplicate_lookup(valid_csv, monkeypatch):
+    original = upload_csv(valid_csv)
+    assert original.status_code == 200
+    check = main.reject_existing_import
+
+    def miss_first_lookup(db, file_hash):
+        # Simulate another request committing after the initial lookup.
+        monkeypatch.setattr(main, "reject_existing_import", check)
+
+    monkeypatch.setattr(main, "reject_existing_import", miss_first_lookup)
+    assert upload_csv(valid_csv).status_code == 409
+    with TestingSessionLocal() as db:
+        assert db.query(ImportBatch).one().id == original.json()["batch_id"]
+        assert db.query(Transaction).count() == 2
+
+
+def test_unrelated_batch_integrity_error_is_500(valid_csv):
+    def violate_not_null(mapper, connection, target):
+        target.filename = None
+
+    event.listen(ImportBatch, "before_insert", violate_not_null)
+    try:
+        response = upload_csv(valid_csv)
+    finally:
+        event.remove(ImportBatch, "before_insert", violate_not_null)
+    assert response.status_code == 500
+    assert response.json()["detail"] == "Failed to import transactions."
+    assert_no_imports()
+    assert upload_csv(valid_csv).status_code == 200
+
+
+def test_import_csv_success(valid_csv):
+    response = upload_csv(valid_csv)
     assert response.status_code == 200
+    assert response.json()["message"] == "CSV imported successfully."
     assert response.json()["imported_count"] == 2
     
     saved = client.get("/transactions")
@@ -239,6 +382,65 @@ def test_import_csv_success():
     }
 
     assert references == {"CSV001", "CSV002"}
+
+
+def test_csv_batch_metadata_and_transaction_links(valid_csv):
+    response = upload_csv(valid_csv)
+    assert response.status_code == 200
+    with TestingSessionLocal() as db:
+        batch = db.query(ImportBatch).one()
+        assert batch.id == response.json()["batch_id"]
+        assert batch.filename == "transactions.csv"
+        assert batch.file_hash == hashlib.sha256(valid_csv).hexdigest()
+        assert batch.transaction_count == 2
+        assert db.query(Transaction).filter_by(batch_id=batch.id).count() == 2
+
+
+@pytest.mark.parametrize("filename", ["transactions.csv", "renamed.csv"])
+def test_duplicate_csv_preserves_original_batch(valid_csv, filename):
+    original = upload_csv(valid_csv)
+    assert original.status_code == 200
+    assert upload_csv(valid_csv, filename).status_code == 409
+    with TestingSessionLocal() as db:
+        assert db.query(ImportBatch).one().id == original.json()["batch_id"]
+        assert db.query(Transaction).count() == 2
+
+
+def test_same_filename_different_contents_creates_new_batch(valid_csv):
+    first = upload_csv(valid_csv)
+    second = upload_csv(valid_csv.replace(b"CSV00", b"NEW00"))
+    assert first.status_code == second.status_code == 200
+    assert first.json()["batch_id"] != second.json()["batch_id"]
+
+
+@pytest.mark.parametrize("existing_batch", [False, True])
+def test_transaction_insert_failure_rolls_back_batch_and_all_rows(valid_csv, existing_batch):
+    if existing_batch:
+        original = upload_csv(valid_csv.replace(b"CSV00", b"OLD00"))
+        assert original.status_code == 200
+        original_id = original.json()["batch_id"]
+
+    def fail_after_insert(mapper, connection, target):
+        raise IntegrityError("transaction insert", {}, ValueError("forced failure"))
+
+    event.listen(Transaction, "after_insert", fail_after_insert)
+    try:
+        response = upload_csv(valid_csv)
+    finally:
+        event.remove(Transaction, "after_insert", fail_after_insert)
+
+    assert response.status_code == 500
+    if existing_batch:
+        with TestingSessionLocal() as db:
+            assert db.query(ImportBatch).one().id == original_id
+            rows = db.query(Transaction).order_by(Transaction.id).all()
+            assert [(r.batch_id, r.transaction_reference, r.amount) for r in rows] == [
+                (original_id, "OLD001", Decimal("1500.00")),
+                (original_id, "OLD002", Decimal("2500.00")),
+            ]
+    else:
+        assert_no_imports()
+    assert upload_csv(valid_csv).status_code == 200
     
 def test_import_csv_missing_columns():
     csv_content = (
@@ -271,6 +473,8 @@ def test_import_csv_invalid_row():
     )
 
     assert response.status_code == 422
+    with TestingSessionLocal() as db:
+        assert db.query(ImportBatch).count() == 0
 
     saved = client.get("/transactions")
 

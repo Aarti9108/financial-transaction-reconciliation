@@ -1,4 +1,3 @@
-```gitignore
 # Python
 __pycache__/
 *.py[cod]
@@ -18,4 +17,6 @@ venv/
 
 # Logs
 *.log
-```
+
+# Local CSV import trials
+/batch_test_*.csv
