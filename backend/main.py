@@ -1,17 +1,21 @@
 import csv
 import hashlib
 import io
+import logging
 from datetime import date, timezone
 from typing import Literal
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File, Query
-from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, FastAPI, Depends, HTTPException, UploadFile, File, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend import analytics
-from backend.database import SessionLocal
+from backend import analytics, auth
+from backend.database import get_db
 from backend.models import ImportBatch, Transaction, ReconciliationResult, ReconciliationRun
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
@@ -37,12 +41,27 @@ app = FastAPI(
 )
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+logger = logging.getLogger(__name__)
+app.add_middleware(
+    CORSMiddleware, allow_origins=auth.CORS_ORIGINS,
+    allow_methods=["GET", "POST", "PATCH"], allow_headers=["Authorization", "Content-Type"],
+)
+app.include_router(auth.router)
+business = APIRouter(dependencies=[Depends(auth.business_access)])
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    # A deployment prefix must never disable redaction of account request bodies.
+    if request.scope.get("endpoint") in (auth.login, auth.create_user, auth.set_active, auth.me):
+        return JSONResponse(status_code=422, content={"detail": "Invalid account request."})
+    return await request_validation_exception_handler(request, exc)
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error(request: Request, exc: SQLAlchemyError):
+    logger.error("Database operation failed")
+    return JSONResponse(status_code=500, content={"detail": "Database operation failed."})
 
 
 @app.get("/")
@@ -57,13 +76,14 @@ def health_check(db: Session = Depends(get_db)):
         return {"status": "healthy"}
 
     except SQLAlchemyError:
+        logger.error("Database health check failed")
         raise HTTPException(
             status_code=503,
             detail="Database connection unavailable."
         )
 
 
-@app.post("/transactions", response_model=TransactionResponse, status_code=201)
+@business.post("/transactions", response_model=TransactionResponse, status_code=201)
 def create_transaction(
     transaction: TransactionCreate,
     db: Session = Depends(get_db)
@@ -77,6 +97,7 @@ def create_transaction(
         return new_transaction
     except SQLAlchemyError:
         db.rollback()
+        logger.error("Transaction creation failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to save transaction."
@@ -98,7 +119,7 @@ def validate_pagination(skip: int, limit: int) -> None:
         )
 
 
-@app.get("/import-batches", response_model=list[ImportBatchResponse])
+@business.get("/import-batches", response_model=list[ImportBatchResponse])
 def get_import_batches(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     validate_pagination(skip, limit)
     return (
@@ -110,7 +131,7 @@ def get_import_batches(skip: int = 0, limit: int = 100, db: Session = Depends(ge
     )
 
 
-@app.get("/transactions", response_model=list[TransactionResponse])
+@business.get("/transactions", response_model=list[TransactionResponse])
 def get_transactions(
     skip: int = 0,
     limit: int = 100,
@@ -185,12 +206,12 @@ def load_batch_sources(request: BatchReconciliationRequest, db: Session):
     return batches[a], batches[b]
 
 
-@app.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
+@business.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
 def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
     return reconcile_transactions(*load_batch_sources(request, db))
 
 
-@app.post("/reconciliation-runs", response_model=RunResponse, status_code=201)
+@business.post("/reconciliation-runs", response_model=RunResponse, status_code=201)
 def create_run(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
     try:
         with db.begin():
@@ -209,10 +230,11 @@ def create_run(request: BatchReconciliationRequest, db: Session = Depends(get_db
             summary = RunResponse.model_validate(run)
         return summary
     except SQLAlchemyError as exc:
+        logger.error("Reconciliation run creation failed")
         raise HTTPException(500, "Failed to save reconciliation run.") from exc
 
 
-@app.get("/reconciliation-runs", response_model=list[RunResponse])
+@business.get("/reconciliation-runs", response_model=list[RunResponse])
 def list_runs(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     validate_pagination(skip, limit)
     return (
@@ -224,7 +246,7 @@ def list_runs(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     )
 
 
-@app.get("/reconciliation-runs/{run_id}", response_model=RunResponse)
+@business.get("/reconciliation-runs/{run_id}", response_model=RunResponse)
 def get_run(run_id: int, db: Session = Depends(get_db)):
     run = db.get(ReconciliationRun, run_id)
     if run is None:
@@ -232,7 +254,7 @@ def get_run(run_id: int, db: Session = Depends(get_db)):
     return run
 
 
-@app.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse])
+@business.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse])
 def list_run_results(
     run_id: int,
     status: ReconciliationStatus | None = None,
@@ -248,19 +270,19 @@ def list_run_results(
     return query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
 
 
-@app.get("/analytics/summary", response_model=DashboardSummary)
+@business.get("/analytics/summary", response_model=DashboardSummary)
 def dashboard_summary(db: Session = Depends(get_db)):
     """Rates are percentages of references in the latest saved run only."""
     return analytics.dashboard(db)
 
 
-@app.get("/analytics/runs/{run_id}", response_model=RunAnalytics)
+@business.get("/analytics/runs/{run_id}", response_model=RunAnalytics)
 def run_analytics(run_id: int, db: Session = Depends(get_db)):
     """Duplicate rows count occurrences beyond the first in each source batch."""
     return analytics.run_statistics(db, get_run(run_id, db))
 
 
-@app.get("/analytics/trends", response_model=list[DailyTrend])
+@business.get("/analytics/trends", response_model=list[DailyTrend])
 def reconciliation_trends(
     start_date: date | None = None,
     end_date: date | None = None,
@@ -275,7 +297,7 @@ def reconciliation_trends(
     return analytics.daily_trends(db, start_date, end_date, skip, limit)
 
 
-@app.get("/analytics/transactions", response_model=list[TransactionGroup])
+@business.get("/analytics/transactions", response_model=list[TransactionGroup])
 def transaction_analytics(
     source: str | None = Query(None, min_length=1, max_length=50, pattern=r"\S"),
     status: Literal["SUCCESS", "PENDING", "FAILED"] | None = None,
@@ -289,7 +311,7 @@ def transaction_analytics(
     return analytics.transaction_groups(db, skip, limit, source, status, currency)
 
 
-@app.get(
+@business.get(
     "/reconciliation-runs/{run_id}/export",
     response_class=StreamingResponse,
     responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
@@ -304,7 +326,7 @@ def export_run(run_id: int, status: ReconciliationStatus | None = None, db: Sess
     )
 
 
-@app.post("/reconcile")
+@business.post("/reconcile")
 def reconcile(
     request: ReconciliationRequest,
     db: Session = Depends(get_db)
@@ -334,6 +356,7 @@ def reconcile(
 
     except SQLAlchemyError:
         db.rollback()
+        logger.error("Reconciliation result persistence failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to save reconciliation results"
@@ -341,7 +364,7 @@ def reconcile(
 
     return results
 
-@app.get("/reconciliation-results")
+@business.get("/reconciliation-results")
 def get_reconciliation_results(db: Session = Depends(get_db)):
     # Keep the original endpoint limited to legacy submissions and its original fields.
     statement = (
@@ -370,7 +393,7 @@ def reject_existing_import(db: Session, file_hash: str) -> None:
         raise HTTPException(409, "This CSV file has already been imported.")
 
 
-@app.post("/transactions/import-csv")
+@business.post("/transactions/import-csv")
 def import_transactions_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
@@ -511,6 +534,7 @@ def import_transactions_csv(
 
     except SQLAlchemyError:
         db.rollback()
+        logger.error("CSV import failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to import transactions."
@@ -518,3 +542,6 @@ def import_transactions_csv(
 
     finally:
         file.file.close()
+
+
+app.include_router(business)

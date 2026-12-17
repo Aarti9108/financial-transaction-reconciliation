@@ -2,6 +2,7 @@ import csv
 import hashlib
 import io
 import json
+import secrets
 from datetime import datetime
 from decimal import Decimal
 
@@ -12,9 +13,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend import main
+from backend import auth, main
 from backend.main import app, get_db
-from backend.models import Base, ImportBatch, ReconciliationResult, ReconciliationRun, Transaction
+from backend.models import Base, ImportBatch, ReconciliationResult, ReconciliationRun, Transaction, User
 
 
 # Create an isolated, in-memory SQLite database for tests
@@ -45,13 +46,20 @@ def override_get_db():
 
 app.dependency_overrides[get_db] = override_get_db
 client = TestClient(app)
+analyst_hash = auth.hasher.hash(secrets.token_urlsafe(32))
 
 
 @pytest.fixture(autouse=True)
 def reset_database():
     Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
+    with TestingSessionLocal.begin() as db:
+        analyst = User(email="analyst@example.org", role="ANALYST", password_hash=analyst_hash)
+        db.add(analyst)
+        db.flush()
+        client.headers["Authorization"] = "Bearer " + auth.issue_token(analyst)
     yield
+    client.headers.pop("Authorization", None)
 
 
 def test_home_endpoint():

@@ -1,9 +1,25 @@
 
-from sqlalchemy import JSON, Column, Integer, String, Numeric, DateTime, ForeignKey
+from sqlalchemy import JSON, Boolean, CheckConstraint, Column, Integer, String, Numeric, DateTime, ForeignKey
 from sqlalchemy.sql import func
 from sqlalchemy.orm import declarative_base
 
 Base = declarative_base()
+
+
+class User(Base):
+    __tablename__ = "users"
+    __table_args__ = (
+        CheckConstraint("role IN ('ADMIN', 'ANALYST', 'VIEWER')", name="ck_users_role"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    email = Column(String(254), nullable=False, unique=True)
+    password_hash = Column(String(255), nullable=False)
+    role = Column(String(10), nullable=False)
+    is_active = Column(Boolean, nullable=False, default=True)
+    token_version = Column(Integer, nullable=False, default=1)
+    created_at = Column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
 
 class ImportBatch(Base):
     __tablename__ = "import_batches"
