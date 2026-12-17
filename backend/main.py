@@ -14,7 +14,7 @@ from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend import analytics, auth
+from backend import analytics, auth, redis_store
 from backend.database import get_db
 from backend.models import ImportBatch, Transaction, ReconciliationResult, ReconciliationRun
 from backend.reconciliation import reconcile_transactions
@@ -73,7 +73,11 @@ def home():
 def health_check(db: Session = Depends(get_db)):
     try:
         db.execute(text("SELECT 1"))
-        return {"status": "healthy"}
+        connected = redis_store.available()
+        return {
+            "status": "healthy" if connected else "degraded",
+            "redis": "connected" if connected else "unavailable",
+        }
 
     except SQLAlchemyError:
         logger.error("Database health check failed")
@@ -93,6 +97,7 @@ def create_transaction(
     try:
         db.add(new_transaction)
         db.commit()
+        redis_store.invalidate("transactions", "summary")
         db.refresh(new_transaction)
         return new_transaction
     except SQLAlchemyError:
@@ -228,6 +233,7 @@ def create_run(request: BatchReconciliationRequest, db: Session = Depends(get_db
             db.flush()
             db.add_all(ReconciliationResult(run_id=run.id, **result) for result in results)
             summary = RunResponse.model_validate(run)
+        redis_store.invalidate("summary", "trends")
         return summary
     except SQLAlchemyError as exc:
         logger.error("Reconciliation run creation failed")
@@ -273,13 +279,13 @@ def list_run_results(
 @business.get("/analytics/summary", response_model=DashboardSummary)
 def dashboard_summary(db: Session = Depends(get_db)):
     """Rates are percentages of references in the latest saved run only."""
-    return analytics.dashboard(db)
+    return redis_store.cached("summary", (), lambda: analytics.dashboard(db))
 
 
 @business.get("/analytics/runs/{run_id}", response_model=RunAnalytics)
 def run_analytics(run_id: int, db: Session = Depends(get_db)):
     """Duplicate rows count occurrences beyond the first in each source batch."""
-    return analytics.run_statistics(db, get_run(run_id, db))
+    return redis_store.cached("run", (run_id,), lambda: analytics.run_statistics(db, get_run(run_id, db)))
 
 
 @business.get("/analytics/trends", response_model=list[DailyTrend])
@@ -294,7 +300,8 @@ def reconciliation_trends(
     validate_pagination(skip, limit)
     if start_date and end_date and start_date > end_date:
         raise HTTPException(400, "start_date cannot be after end_date.")
-    return analytics.daily_trends(db, start_date, end_date, skip, limit)
+    params = (start_date, end_date, skip, limit)
+    return redis_store.cached("trends", params, lambda: analytics.daily_trends(db, *params))
 
 
 @business.get("/analytics/transactions", response_model=list[TransactionGroup])
@@ -308,7 +315,8 @@ def transaction_analytics(
 ):
     """One row per source, transaction status and currency, including manual entries."""
     validate_pagination(skip, limit)
-    return analytics.transaction_groups(db, skip, limit, source, status, currency)
+    params = (skip, limit, source, status, currency)
+    return redis_store.cached("transactions", params, lambda: analytics.transaction_groups(db, *params))
 
 
 @business.get(
@@ -513,6 +521,7 @@ def import_transactions_csv(
 
         db.add_all(transactions)
         db.commit()
+        redis_store.invalidate("transactions", "summary")
 
         return {
             "message": "CSV imported successfully.",

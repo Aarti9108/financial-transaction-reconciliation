@@ -8,12 +8,13 @@ from decimal import Decimal
 
 import pytest
 from fastapi.testclient import TestClient
+from redis.exceptions import ConnectionError as RedisConnectionError
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend import auth, main
+from backend import analytics, auth, main, redis_store
 from backend.main import app, get_db
 from backend.models import Base, ImportBatch, ReconciliationResult, ReconciliationRun, Transaction, User
 
@@ -75,7 +76,7 @@ def test_health_endpoint():
     response = client.get("/health")
 
     assert response.status_code == 200
-    assert response.json() == {"status": "healthy"}
+    assert response.json() == {"status": "healthy", "redis": "connected"}
 
 
 def test_create_transaction():
@@ -362,6 +363,106 @@ def test_legacy_history_and_preview_stay_separate(run_sources):
     assert client.get("/reconciliation-runs").json() == []
     save_run(run_sources)
     assert client.get("/reconciliation-results").json() == expected
+
+
+@pytest.mark.parametrize("path,operation,group,ttl", [
+    ("/analytics/summary", "dashboard", "summary", 30),
+    ("/analytics/runs/{id}", "run_statistics", "run", 300),
+    ("/analytics/trends", "daily_trends", "trends", 60),
+    ("/analytics/transactions", "transaction_groups", "transactions", 60),
+])
+def test_cache_hit_miss_and_expiration(path, operation, group, ttl, run_sources, redis_client, monkeypatch):
+    path = path.format(id=save_run(run_sources)["id"])
+    original = getattr(analytics, operation)
+    calls = []
+
+    def counted(*args):
+        calls.append(True)
+        return original(*args)
+
+    monkeypatch.setattr(analytics, operation, counted)
+    first = client.get(path)
+    assert first.status_code == 200
+    assert client.get(path).json() == first.json()
+    assert len(calls) == 1
+    key, = [k for k in redis_client.keys(f"*:analytics:{group}:*") if not k.endswith(b":generation")]
+    assert 0 < redis_client.ttl(key) <= ttl
+    redis_client.expire(key, 0)
+    assert client.get(path).json() == first.json()
+    assert len(calls) == 2
+    redis_client.set(key, b"broken")
+    assert client.get(path).json() == first.json()
+    assert len(calls) == 3
+
+
+def test_cached_analytics_follow_commits_and_preserve_decimal_values(run_sources):
+    summary = "/analytics/summary"
+    groups = "/analytics/transactions"
+    assert client.get(summary).json()["total_transactions"] == 9
+    assert client.get(groups + "?currency=GBP").json() != []
+    assert client.get(groups + "?currency=INR&source=A").json()[0]["total_amount"] == "10000000000.99"
+    manual = {"transaction_reference": "M", "source": "A", "amount": "0.02", "status": "SUCCESS",
+              "currency": "INR", "transaction_date": "2026-01-01"}
+    assert client.post("/transactions", json=manual).status_code == 201
+    assert client.get(summary).json()["total_transactions"] == 10
+    filtered = groups + "?currency=INR&source=A"
+    assert client.get(filtered).json()[0]["total_amount"] == "10000000001.01"
+    assert client.get(filtered).json()[0]["total_amount"] == "10000000001.01"
+    import_rows("CSV,A,1.01,INR,SUCCESS,2026-01-01")
+    assert client.get(filtered).json()[0]["total_amount"] == "10000000002.02"
+    assert client.get(summary).json()["total_import_batches"] == 3
+    assert client.get("/analytics/trends").json() == []
+    run = save_run(run_sources)
+    assert client.get(summary).json()["latest_run"] == run
+    assert client.get("/analytics/trends").json()[0]["run_count"] == 1
+    assert client.get("/analytics/trends?skip=1").json() == []
+    assert client.get("/analytics/runs/999").status_code == 404
+    assert client.get(f"/analytics/runs/{run['id']}").json()["run_id"] == run["id"]
+
+
+def test_failed_commit_keeps_cached_summary(valid_csv, monkeypatch):
+    original = client.get("/analytics/summary").json()
+
+    def fail_insert(mapper, connection, target):
+        raise IntegrityError("forced", {}, ValueError())
+
+    event.listen(Transaction, "after_insert", fail_insert)
+    try:
+        assert upload_csv(valid_csv).status_code == 500
+    finally:
+        event.remove(Transaction, "after_insert", fail_insert)
+    monkeypatch.setattr(analytics, "dashboard", lambda db: pytest.fail("cache invalidated on rollback"))
+    assert client.get("/analytics/summary").json() == original
+
+
+def test_redis_outage_health_fallback_and_recovery(valid_csv, redis_client, monkeypatch):
+    path = "/analytics/summary"
+    assert client.get(path).json()["total_transactions"] == 0
+
+    def offline(*args, **kwargs):
+        raise RedisConnectionError("connection unavailable")
+
+    with monkeypatch.context() as patch:
+        for method in ("get", "ping", "mset", "set"):
+            patch.setattr(redis_client, method, offline)
+        assert client.get("/health").json() == {"status": "degraded", "redis": "unavailable"}
+        assert client.get("/analytics/transactions").json() == []
+        assert upload_csv(valid_csv).status_code == 200
+        assert client.get(path).json()["total_transactions"] == 2
+    assert client.get(path).json()["total_transactions"] == 2
+    monkeypatch.setattr(redis_client, "set", offline)
+    assert len(client.get("/analytics/transactions").json()) == 2
+
+
+def test_inflight_read_cannot_repopulate_current_generation(redis_client):
+    def stale_query():
+        redis_store.invalidate("trends")
+        return []
+
+    assert redis_store.cached("trends", (), stale_query) == []
+    calls = []
+    redis_store.cached("trends", (), lambda: calls.append(True) or [])
+    assert calls == [True]
 
 
 def test_empty_analytics_exclude_legacy_results():

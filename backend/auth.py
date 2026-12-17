@@ -2,11 +2,7 @@
 import logging
 import os
 import secrets
-from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
-from math import ceil
-from threading import Lock
-from time import monotonic
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -22,6 +18,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db
 from backend.models import User
+from backend.redis_store import LoginThrottle
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -110,49 +107,6 @@ def issue_token(user: User):
 
 def unauthorized():
     return HTTPException(401, "Authentication failed.", headers={"WWW-Authenticate": "Bearer"})
-
-
-class LoginThrottle:
-    """Bound failed and concurrent attempts per account and peer in this process."""
-
-    WINDOW = 300
-    MAX_KEYS = 10000
-
-    def __init__(self):
-        self.lock = Lock()
-        self.buckets = OrderedDict()
-
-    def reserve(self, email, peer):
-        limits = [(("account", email), 5), (("peer", peer), 30)]
-        with self.lock:
-            now = monotonic()
-            # Fixed expiry windows are ordered by first attempt, not last access.
-            while self.buckets and next(iter(self.buckets.values()))[0] <= now:
-                self.buckets.popitem(last=False)
-            for key, limit in limits:
-                if key in self.buckets:
-                    expiry, count = self.buckets[key]
-                    if count >= limit:
-                        raise HTTPException(429, "Too many login attempts.",
-                                            headers={"Retry-After": str(ceil(expiry - now))})
-            if len(self.buckets) + sum(key not in self.buckets for key, _ in limits) > self.MAX_KEYS:
-                raise HTTPException(429, "Too many login attempts.", headers={"Retry-After": "30"})
-            reservations = []
-            for key, _ in limits:
-                expiry, count = self.buckets.get(key, (now + self.WINDOW, 0))
-                self.buckets[key] = (expiry, count + 1)
-                reservations.append((key, expiry))
-            return reservations
-
-    def release(self, reservations):
-        with self.lock:
-            for key, expiry in reservations:
-                if key in self.buckets and self.buckets[key][0] == expiry:
-                    count = self.buckets[key][1]
-                    if count == 1:
-                        del self.buckets[key]
-                    else:
-                        self.buckets[key] = (expiry, count - 1)
 
 
 login_throttle = LoginThrottle()

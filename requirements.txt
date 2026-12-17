@@ -7,9 +7,11 @@ psycopg[binary]==3.3.6
 pydantic==2.14.1
 python-dotenv==1.2.4
 python-multipart==0.0.32
+redis==7.4.1
 SQLAlchemy==2.1.6
 uvicorn==0.54.0
 
 # API tests
+fakeredis[lua]==2.41.0
 httpx2==2.16.0
 pytest==9.1.1

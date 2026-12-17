@@ -6,6 +6,8 @@ from threading import Barrier
 
 import jwt
 import pytest
+import fakeredis
+from redis.exceptions import ConnectionError as RedisConnectionError
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine, select
@@ -238,18 +240,17 @@ def test_bootstrap_is_initial_only(sessions, password):
         assert db.query(User).filter_by(role="ADMIN").count() == 1
 
 
-def test_account_throttle_expires_and_does_not_expose_credentials(client, password, monkeypatch, caplog):
-    clock = [1000.0]
-    monkeypatch.setattr(auth, "monotonic", lambda: clock[0])
+def test_account_throttle_expires_and_does_not_expose_credentials(client, password, redis_client, caplog):
     wrong = secrets.token_urlsafe(24)
     for _ in range(5):
         assert login(client, "ADMIN@example.org", wrong).status_code == 401
     blocked = login(client, "admin@example.org", password)
     assert blocked.status_code == 429
-    assert blocked.headers["retry-after"] == "300"
+    assert 0 < int(blocked.headers["retry-after"]) <= 300
     assert login(client, "viewer@example.org", password).status_code == 200
     assert wrong not in caplog.text and password not in caplog.text
-    clock[0] += 300
+    for key in redis_client.keys("*:account:*"):
+        redis_client.expire(key, 0)
     assert login(client, "admin@example.org", password).status_code == 200
 
 
@@ -262,11 +263,12 @@ def test_peer_limit_applies_across_accounts_and_ignores_spoofed_header(client, p
 
 
 def test_parallel_attempt_reservations_are_bounded():
-    throttle = auth.LoginThrottle()
+    server = fakeredis.FakeServer()
+    workers = [auth.LoginThrottle(fakeredis.FakeRedis(server=server)) for _ in range(3)]
 
-    def attempt(_):
+    def attempt(n):
         try:
-            throttle.reserve("example@example.org", "peer")
+            workers[n % 3].reserve("example@example.org", str(n))
             return True
         except auth.HTTPException as exc:
             assert exc.status_code == 429
@@ -274,6 +276,44 @@ def test_parallel_attempt_reservations_are_bounded():
 
     with ThreadPoolExecutor(max_workers=8) as pool:
         assert sum(pool.map(attempt, range(20))) == 5
+
+
+def test_shared_peer_limit_and_late_release_do_not_erase_new_attempts():
+    server = fakeredis.FakeServer()
+    first = auth.LoginThrottle(fakeredis.FakeRedis(server=server))
+    second = auth.LoginThrottle(fakeredis.FakeRedis(server=server))
+    reservation = first.reserve("old@example.org", "peer")
+    for key in reservation[0]:
+        first.connection.expire(key, 0)
+    for n in range(30):
+        second.reserve(f"account{n}@example.org", "peer")
+    first.release(reservation)
+    with pytest.raises(auth.HTTPException) as blocked:
+        first.reserve("other@example.org", "peer")
+    assert blocked.value.status_code == 429
+    assert all(b"@example.org" not in key for key in second.connection.keys())
+
+
+def test_redis_outage_denies_login_without_exposing_connection_details(client, password, redis_client,
+                                                                      monkeypatch, caplog):
+    def unavailable(*args, **kwargs):
+        raise RedisConnectionError("private-test-configuration")
+
+    monkeypatch.setattr(redis_client, "eval", unavailable)
+    response = login(client, "admin@example.org", password)
+    assert response.status_code == 503 and response.headers["retry-after"] == "5"
+    assert "private-test-configuration" not in caplog.text + response.text
+    assert "access_token" not in response.text
+
+
+def test_unauthenticated_request_never_reads_cached_analytics(client, sessions, redis_client, monkeypatch):
+    assert client.get("/analytics/summary", headers=headers(sessions, "VIEWER")).status_code == 200
+    monkeypatch.setattr(redis_client, "get", lambda *args: pytest.fail("cache read before authorization"))
+    assert client.get("/analytics/summary").status_code == 401
+    token = headers(sessions, "VIEWER")
+    with sessions.begin() as db:
+        db.get(User, 3).is_active = False
+    assert client.get("/analytics/summary", headers=token).status_code == 401
 
 
 def test_signed_tokens_reject_invalid_claim_types_and_lifetimes(client, sessions):
