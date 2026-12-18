@@ -2,12 +2,12 @@ import csv
 import hashlib
 import io
 import logging
-from datetime import date, timezone
+from datetime import date
 from typing import Literal
 
-from fastapi import APIRouter, FastAPI, Depends, HTTPException, UploadFile, File, Query, Request
+from fastapi import Response, APIRouter, FastAPI, Depends, HTTPException, UploadFile, File, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.exception_handlers import request_validation_exception_handler
+from pydantic import ValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select, text
@@ -44,18 +44,53 @@ app = FastAPI(
 logger = logging.getLogger(__name__)
 app.add_middleware(
     CORSMiddleware, allow_origins=auth.CORS_ORIGINS,
-    allow_methods=["GET", "POST", "PATCH"], allow_headers=["Authorization", "Content-Type"],
+    allow_credentials=True, allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Authorization", "Content-Type", "X-Ledgerly"],
+    expose_headers=["X-Page-Offset", "X-Total-Count"],
 )
 app.include_router(auth.router)
 business = APIRouter(dependencies=[Depends(auth.business_access)])
 
 
+def safe_issues(errors, login=False):
+    messages = {
+        "email": "Enter a valid email address.",
+        "password": ("Enter your password (up to 256 characters)." if login else
+                     "Use 15–256 characters including at least one non-space character."),
+        "role": "Choose ADMIN, ANALYST or VIEWER.",
+        "is_active": "Select active or inactive.",
+        "transaction_reference": "Enter a reference of 1–100 characters.",
+        "source": "Enter a source of 1–50 characters.",
+        "currency": "Choose INR, USD, GBP or EUR.",
+        "amount": "Use a positive amount up to 9999999999.99 with at most two decimal places.",
+        "status": "Choose SUCCESS, FAILED or PENDING.",
+        "transaction_date": "Enter a valid ISO date or timestamp. Zone-free dates use UTC.",
+        "file": "Choose a CSV file.",
+        "limit": "Select a valid page size.",
+        "skip": "Use a non-negative page offset.",
+        "source_a_batch_id": "Select a valid first batch.",
+        "source_b_batch_id": "Select a valid second batch.",
+    }
+    issues = []
+    for error in errors[:8]:
+        location = error.get("loc") or ["request"]
+        field = location[-1] if location[-1] in messages else "request"
+        message = messages.get(field, "Check the required fields and remove unsupported values.")
+        if error["type"] == "missing" and field != "request":
+            message = f"{field.replace('_', ' ').capitalize()} is required."
+        elif field == "status" and location[0] == "query":
+            message = "Choose a supported status filter."
+        issues.append({"field": field, "message": message})
+    return issues
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_error(request: Request, exc: RequestValidationError):
-    # A deployment prefix must never disable redaction of account request bodies.
-    if request.scope.get("endpoint") in (auth.login, auth.create_user, auth.set_active, auth.me):
-        return JSONResponse(status_code=422, content={"detail": "Invalid account request."})
-    return await request_validation_exception_handler(request, exc)
+    issues = safe_issues(exc.errors(), request.scope.get("endpoint") is auth.login)
+    return JSONResponse(status_code=422, content={
+        "detail": " ".join(dict.fromkeys(issue["message"] for issue in issues)),
+        "issues": issues,
+    })
 
 
 @app.exception_handler(SQLAlchemyError)
@@ -185,6 +220,7 @@ def load_batch_sources(request: BatchReconciliationRequest, db: Session):
         select(
             ImportBatch.id.label("batch_id"),
             Transaction.id.label("transaction_id"),
+            Transaction.source,
             Transaction.transaction_reference,
             Transaction.amount,
             Transaction.currency,
@@ -260,20 +296,44 @@ def get_run(run_id: int, db: Session = Depends(get_db)):
     return run
 
 
-@business.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse])
+@business.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse],
+              response_model_exclude_unset=True)
 def list_run_results(
     run_id: int,
+    response: Response,
     status: ReconciliationStatus | None = None,
     skip: int = 0,
     limit: int = 100,
+    reference: str = Query("", max_length=100),
+    discrepancies: bool = False,
+    detailed: bool = False,
+    focus_id: int | None = Query(None, gt=0),
     db: Session = Depends(get_db),
 ):
     validate_pagination(skip, limit)
-    get_run(run_id, db)
+    run = get_run(run_id, db)
     query = db.query(ReconciliationResult).filter_by(run_id=run_id)
+    if discrepancies:
+        query = query.filter(ReconciliationResult.status != "MATCHED")
     if status is not None:
         query = query.filter_by(status=status)
-    return query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
+    if reference.strip():
+        query = query.filter(ReconciliationResult.transaction_reference.icontains(
+            reference.strip(), autoescape=True))
+    if focus_id is not None:
+        if not query.filter_by(id=focus_id).count():
+            raise HTTPException(404, "Result is not in this selection.")
+        position = query.filter(ReconciliationResult.id < focus_id).count()
+        skip = position // limit * limit
+    response.headers["X-Page-Offset"] = str(skip)
+    response.headers["X-Total-Count"] = str(query.count())
+    rows = query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
+    if detailed:
+        return analytics.detailed_rows(db, run, rows)
+    # Keep the original discrepancy-only representation for existing consumers.
+    return [dict(id=row.id, run_id=run_id, transaction_reference=row.transaction_reference,
+                 status=row.status, details=None if row.status == "MATCHED" else row.details)
+            for row in rows]
 
 
 @business.get("/analytics/summary", response_model=DashboardSummary)
@@ -324,11 +384,13 @@ def transaction_analytics(
     response_class=StreamingResponse,
     responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
 )
-def export_run(run_id: int, status: ReconciliationStatus | None = None, db: Session = Depends(get_db)):
-    """Download all matching results. The details column contains JSON snapshots."""
-    get_run(run_id, db)
+def export_run(run_id: int, status: ReconciliationStatus | None = None,
+               layout: Literal["machine", "analyst"] = "machine", db: Session = Depends(get_db)):
+    """Structured analyst output or the original JSON-in-CSV format."""
+    run = get_run(run_id, db)
     return StreamingResponse(
-        analytics.export_results(db, run_id, status),
+        (analytics.analyst_export(db, run, status) if layout == "analyst"
+         else analytics.export_results(db, run_id, status)),
         media_type="text/csv",
         headers={"Content-Disposition": f'attachment; filename="reconciliation-{run_id}.csv"'},
     )
@@ -445,7 +507,7 @@ def import_transactions_csv(
             raise HTTPException(
                 status_code=400,
                 detail={
-                    "message": "CSV contains missing required columns.",
+                    "message": "CSV contains missing required columns. Add " + ", ".join(sorted(required_columns.difference(headers))) + ".",
                     "required_columns": sorted(required_columns),
                 }
             )
@@ -473,16 +535,13 @@ def import_transactions_csv(
                     "transaction_date": row["transaction_date"],
                 })
 
-            except ValueError as exc:
+            except ValidationError as exc:
                 total_errors += 1
                 if len(errors) < MAX_CSV_ERRORS:
-                    errors.append({"row": row_number, "error": str(exc)})
+                    errors.append({"row": row_number, "issues": safe_issues(exc.errors())})
                 continue
 
             if not total_errors:
-                # SQLite drops offsets on storage. Preserve the instant as UTC.
-                if transaction.transaction_date.tzinfo is not None:
-                    transaction.transaction_date = transaction.transaction_date.astimezone(timezone.utc)
                 transactions.append(Transaction(**transaction.model_dump()))
 
         if errors:

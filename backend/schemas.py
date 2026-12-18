@@ -1,8 +1,13 @@
 from datetime import date, datetime
 from decimal import Decimal
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
+
+
+from backend.reconciliation import as_utc
+
+UtcTimestamp = Annotated[datetime, AfterValidator(as_utc)]
 
 
 class TransactionCreate(BaseModel):
@@ -21,7 +26,7 @@ class TransactionCreate(BaseModel):
     )
     currency: Literal["INR", "USD", "EUR", "GBP"] = "INR"
     status: Literal["SUCCESS", "FAILED", "PENDING"]
-    transaction_date: datetime
+    transaction_date: UtcTimestamp
 
     @field_validator("transaction_reference", "source")
     @classmethod
@@ -42,7 +47,7 @@ class TransactionCreate(BaseModel):
 class TransactionResponse(TransactionCreate):
     id: int
     batch_id: int | None = None
-    created_at: datetime | None = None
+    created_at: UtcTimestamp | None = None
 
     model_config = ConfigDict(from_attributes=True)
 
@@ -53,7 +58,7 @@ class ImportBatchResponse(BaseModel):
     id: int
     filename: str
     transaction_count: int
-    created_at: datetime | None
+    created_at: UtcTimestamp | None
 
 
 class BatchReconciliationRequest(BaseModel):
@@ -77,21 +82,23 @@ class RunResponse(BatchReconciliationRequest):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    created_at: datetime
+    created_at: UtcTimestamp
     total_references: int
     matched_count: int
     discrepancy_count: int
 
 
 class TransactionSnapshot(BaseModel):
+    source: str | None = None
     transaction_id: int
     amount: Decimal
     currency: str
     status: str
-    transaction_date: datetime
+    transaction_date: UtcTimestamp
 
 
 class DiscrepancyDetails(BaseModel):
+    recovered: bool | None = None
     source_a_count: int
     source_b_count: int
     source_a: list[TransactionSnapshot]
@@ -167,7 +174,7 @@ class ReconciliationTransaction(BaseModel):
     
     status: Literal["SUCCESS", "FAILED", "PENDING"]
 
-    transaction_date: datetime | None = None
+    transaction_date: UtcTimestamp | None = None
 
     @field_validator("transaction_reference")
     @classmethod

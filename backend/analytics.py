@@ -1,5 +1,7 @@
 """Read-only aggregates and CSV reporting for saved reconciliation runs."""
 
+from collections import defaultdict
+from itertools import zip_longest
 import csv
 import io
 import json
@@ -9,6 +11,7 @@ from decimal import Decimal
 from sqlalchemy import BigInteger, func, select
 from sqlalchemy.orm import Session
 
+from backend.reconciliation import as_utc, reconcile_transactions
 from backend.models import ImportBatch, ReconciliationResult, ReconciliationRun, Transaction
 
 
@@ -153,11 +156,81 @@ def export_results(db: Session, run_id: int, status: str | None):
         for reference, outcome, details in rows:
             writer.writerow([
                 run_id, spreadsheet_cell(reference), spreadsheet_cell(outcome),
-                json.dumps(details, ensure_ascii=False, separators=(",", ":")) if details else "",
+                json.dumps(details, ensure_ascii=False, separators=(",", ":")) if details and outcome != "MATCHED" else "",
             ])
             if buffer.tell() >= 65536:
                 yield buffer.getvalue()
                 buffer.seek(0)
                 buffer.truncate()
+    if buffer.tell():
+        yield buffer.getvalue()
+
+
+
+def detailed_rows(db, run, rows):
+    """Read immutable snapshots first. Reconstruct only unambiguous legacy matches."""
+    legacy = [r.transaction_reference for r in rows if r.status == "MATCHED" and not r.details]
+    grouped = defaultdict(list)
+    if legacy:
+        ids = (run.source_a_batch_id, run.source_b_batch_id)
+        statement = select(
+            Transaction.batch_id, Transaction.id.label("transaction_id"),
+            Transaction.transaction_reference, Transaction.source, Transaction.amount,
+            Transaction.currency, Transaction.status, Transaction.transaction_date,
+            Transaction.created_at,
+        ).where(Transaction.batch_id.in_(ids), Transaction.transaction_reference.in_(legacy))
+        for tx in db.execute(statement).mappings():
+            grouped[tx.batch_id, tx.transaction_reference].append(tx)
+
+    for row in rows:
+        ref = row.transaction_reference
+        details = row.details
+        if not details and row.status == "MATCHED":
+            a, b = (grouped[batch, ref] for batch in ids)
+            if (len(a) == len(b) == 1 and all(
+                    t.created_at and as_utc(t.created_at) <= as_utc(run.created_at) for t in a + b)):
+                pair = reconcile_transactions(a, b, include_details=True)[0]
+                if pair["status"] == "MATCHED":
+                    details = dict(pair["details"], recovered=True)
+        yield dict(id=row.id, run_id=run.id, transaction_reference=ref,
+                   status=row.status, details=details)
+
+
+def analyst_export(db, run, status):
+    """One line per occurrence. Duplicate positions do not imply a pairing."""
+    buffer = io.StringIO(newline="")
+    writer = csv.writer(buffer, quoting=csv.QUOTE_ALL)
+    fields = ["source", "transaction_id", "amount", "currency", "status", "transaction_date"]
+    writer.writerow(["run_id", "transaction_reference", "result_status", "detail_origin",
+                     "occurrence", "a_batch_id", "b_batch_id",
+                     *[side + "_" + f for side in ("a", "b") for f in fields],
+                     "amount_difference_a_minus_b"])
+    query = select(ReconciliationResult).where(ReconciliationResult.run_id == run.id)
+    if status:
+        query = query.where(ReconciliationResult.status == status)
+    last = 0
+    while True:
+        rows = db.scalars(query.where(ReconciliationResult.id > last)
+                          .order_by(ReconciliationResult.id).limit(250)).all()
+        if not rows:
+            break
+        last = rows[-1].id
+        for row in detailed_rows(db, run, rows):
+            details = row["details"] or {}
+            a, b = details.get("source_a", []), details.get("source_b", [])
+            origin = ("recovered" if details.get("recovered") else
+                      "snapshot" if details else "unavailable")
+            difference = ""
+            if len(a) == len(b) == 1 and a[0]["currency"] == b[0]["currency"]:
+                difference = format(Decimal(a[0]["amount"]) - Decimal(b[0]["amount"]), ".2f")
+            for i, (left, right) in enumerate(zip_longest(a or [{}], b, fillvalue={}), 1):
+                values = [spreadsheet_cell(str(record.get(field) or ""))
+                          for record in (left, right) for field in fields]
+                writer.writerow([run.id, spreadsheet_cell(row["transaction_reference"]),
+                                 spreadsheet_cell(row["status"]), origin, i,
+                                 run.source_a_batch_id, run.source_b_batch_id, *values, difference])
+        yield buffer.getvalue()
+        buffer.seek(0)
+        buffer.truncate()
     if buffer.tell():
         yield buffer.getvalue()

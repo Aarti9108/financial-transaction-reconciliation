@@ -72,3 +72,16 @@ class ReconciliationResult(Base):
     details = Column(JSON(none_as_null=True), nullable=True)
     transaction_reference = Column(String(100), nullable=False, index=True)
     status = Column(String(50), nullable=False)
+
+
+class RefreshSession(Base):
+    __tablename__ = "refresh_sessions"
+
+    id = Column(String(32), primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    token_version = Column(Integer, nullable=False)
+    token_hash = Column(String(64), nullable=False)
+    generation = Column(Integer, nullable=False)
+    rotated_at = Column(DateTime(timezone=True), nullable=False)
+    expires_at = Column(DateTime(timezone=True), nullable=False, index=True)
+    revoked = Column(Boolean, nullable=False, default=False)

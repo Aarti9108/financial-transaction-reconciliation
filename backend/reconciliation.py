@@ -26,6 +26,7 @@ def normalize_date(value):
 def snapshot(record):
     # JSON numbers cannot reliably preserve fixed-point monetary values.
     return {
+        "source": record["source"],
         "transaction_id": record["transaction_id"],
         "amount": str(record["amount"]),
         "currency": record["currency"],
@@ -98,7 +99,7 @@ def reconcile_transactions(source_a, source_b, *, include_details=False):
 
         # Step 5: Save the result
         result = {"transaction_reference": reference, "status": status}
-        if include_details and status != "MATCHED":
+        if include_details:
             result["details"] = {
                 "source_a_count": len(records_a),
                 "source_b_count": len(records_b),
