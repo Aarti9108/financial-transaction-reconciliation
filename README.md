@@ -1,8 +1,12 @@
 # Ledgerly
 
+[![Live Demo](https://img.shields.io/badge/Live_Demo-Open_Ledgerly-0F766E?style=flat)](https://ledgerly-52ua.onrender.com)
+
 ![Python](https://img.shields.io/badge/Python-306998?style=flat) ![FastAPI](https://img.shields.io/badge/FastAPI-00796B?style=flat) ![React](https://img.shields.io/badge/React-166580?style=flat) ![TypeScript](https://img.shields.io/badge/TypeScript-275D99?style=flat) ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-336791?style=flat) ![Redis](https://img.shields.io/badge/Redis-B32A22?style=flat) ![Tailwind CSS](https://img.shields.io/badge/Tailwind%20CSS-0E7490?style=flat)
 
 Ledgerly compares a bank statement with a payment gateway or ledger export. It groups payments by reference, records a decision for each reference and shows both records behind a discrepancy.
+
+**[Open the live demo](https://ledgerly-52ua.onrender.com)** · The free service may take a minute to wake up. Choose **Sign In** and use the viewer credentials shared privately by the project owner. Request access privately if needed. All demo records are synthetic. Viewers can inspect and export results but cannot import files, run comparisons or manage users.
 
 **Stack** · React, TypeScript and Tailwind CSS power the workspace. A Python API built with FastAPI runs comparisons, stores results in PostgreSQL and uses Redis for analytics caching and login throttling.
 
