@@ -83,3 +83,5 @@ test-results/
 *.jpeg
 *.webp
 !/docs/screenshots/*.png
+
+frontend/.vite/
