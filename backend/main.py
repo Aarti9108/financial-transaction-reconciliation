@@ -1,20 +1,34 @@
 import csv
 import hashlib
 import io
-from datetime import timezone
+import logging
+from datetime import date
+from typing import Literal
 
-from fastapi import FastAPI, Depends, HTTPException, UploadFile, File
+from fastapi import Response, APIRouter, FastAPI, Depends, HTTPException, UploadFile, File, Query, Request
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy import select, text
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from backend.database import SessionLocal
-from backend.models import ImportBatch, Transaction, ReconciliationResult
+from backend import analytics, auth, redis_store
+from backend.database import get_db
+from backend.models import ImportBatch, Transaction, ReconciliationResult, ReconciliationRun
 from backend.reconciliation import reconcile_transactions
 from backend.schemas import (
     BatchReconciliationRequest,
+    DailyTrend,
+    DashboardSummary,
+    RunAnalytics,
+    TransactionGroup,
     ImportBatchResponse,
     ReconciliationResultResponse,
+    ReconciliationStatus,
+    RunResponse,
+    RunResultResponse,
     TransactionCreate,
     TransactionResponse,
     ReconciliationRequest,
@@ -27,12 +41,62 @@ app = FastAPI(
 )
 
 
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
+logger = logging.getLogger(__name__)
+app.add_middleware(
+    CORSMiddleware, allow_origins=auth.CORS_ORIGINS,
+    allow_credentials=True, allow_methods=["GET", "POST", "PATCH"],
+    allow_headers=["Authorization", "Content-Type", "X-Ledgerly"],
+    expose_headers=["X-Page-Offset", "X-Total-Count"],
+)
+app.include_router(auth.router)
+business = APIRouter(dependencies=[Depends(auth.business_access)])
+
+
+def safe_issues(errors, login=False):
+    messages = {
+        "email": "Enter a valid email address.",
+        "password": ("Enter your password (up to 256 characters)." if login else
+                     "Use 15–256 characters including at least one non-space character."),
+        "role": "Choose ADMIN, ANALYST or VIEWER.",
+        "is_active": "Select active or inactive.",
+        "transaction_reference": "Enter a reference of 1–100 characters.",
+        "source": "Enter a source of 1–50 characters.",
+        "currency": "Choose INR, USD, GBP or EUR.",
+        "amount": "Use a positive amount up to 9999999999.99 with at most two decimal places.",
+        "status": "Choose SUCCESS, FAILED or PENDING.",
+        "transaction_date": "Enter a valid ISO date or timestamp. Zone-free dates use UTC.",
+        "file": "Choose a CSV file.",
+        "limit": "Select a valid page size.",
+        "skip": "Use a non-negative page offset.",
+        "source_a_batch_id": "Select a valid first batch.",
+        "source_b_batch_id": "Select a valid second batch.",
+    }
+    issues = []
+    for error in errors[:8]:
+        location = error.get("loc") or ["request"]
+        field = location[-1] if location[-1] in messages else "request"
+        message = messages.get(field, "Check the required fields and remove unsupported values.")
+        if error["type"] == "missing" and field != "request":
+            message = f"{field.replace('_', ' ').capitalize()} is required."
+        elif field == "status" and location[0] == "query":
+            message = "Choose a supported status filter."
+        issues.append({"field": field, "message": message})
+    return issues
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_error(request: Request, exc: RequestValidationError):
+    issues = safe_issues(exc.errors(), request.scope.get("endpoint") is auth.login)
+    return JSONResponse(status_code=422, content={
+        "detail": " ".join(dict.fromkeys(issue["message"] for issue in issues)),
+        "issues": issues,
+    })
+
+
+@app.exception_handler(SQLAlchemyError)
+async def database_error(request: Request, exc: SQLAlchemyError):
+    logger.error("Database operation failed")
+    return JSONResponse(status_code=500, content={"detail": "Database operation failed."})
 
 
 @app.get("/")
@@ -44,16 +108,21 @@ def home():
 def health_check(db: Session = Depends(get_db)):
     try:
         db.execute(text("SELECT 1"))
-        return {"status": "healthy"}
+        connected = redis_store.available()
+        return {
+            "status": "healthy" if connected else "degraded",
+            "redis": "connected" if connected else "unavailable",
+        }
 
     except SQLAlchemyError:
+        logger.error("Database health check failed")
         raise HTTPException(
             status_code=503,
             detail="Database connection unavailable."
         )
 
 
-@app.post("/transactions", response_model=TransactionResponse, status_code=201)
+@business.post("/transactions", response_model=TransactionResponse, status_code=201)
 def create_transaction(
     transaction: TransactionCreate,
     db: Session = Depends(get_db)
@@ -63,10 +132,12 @@ def create_transaction(
     try:
         db.add(new_transaction)
         db.commit()
+        redis_store.invalidate("transactions", "summary")
         db.refresh(new_transaction)
         return new_transaction
     except SQLAlchemyError:
         db.rollback()
+        logger.error("Transaction creation failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to save transaction."
@@ -88,7 +159,7 @@ def validate_pagination(skip: int, limit: int) -> None:
         )
 
 
-@app.get("/import-batches", response_model=list[ImportBatchResponse])
+@business.get("/import-batches", response_model=list[ImportBatchResponse])
 def get_import_batches(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
     validate_pagination(skip, limit)
     return (
@@ -100,7 +171,7 @@ def get_import_batches(skip: int = 0, limit: int = 100, db: Session = Depends(ge
     )
 
 
-@app.get("/transactions", response_model=list[TransactionResponse])
+@business.get("/transactions", response_model=list[TransactionResponse])
 def get_transactions(
     skip: int = 0,
     limit: int = 100,
@@ -139,8 +210,7 @@ def get_transactions(
     )
 
 
-@app.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
-def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+def load_batch_sources(request: BatchReconciliationRequest, db: Session):
     a, b = request.source_a_batch_id, request.source_b_batch_id
     if a == b:
         raise HTTPException(400, "Select two different import batches.")
@@ -149,6 +219,8 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
     statement = (
         select(
             ImportBatch.id.label("batch_id"),
+            Transaction.id.label("transaction_id"),
+            Transaction.source,
             Transaction.transaction_reference,
             Transaction.amount,
             Transaction.currency,
@@ -157,6 +229,7 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
         )
         .outerjoin(Transaction, Transaction.batch_id == ImportBatch.id)
         .where(ImportBatch.id.in_([a, b]))
+        .order_by(Transaction.id)
     )
     batches = {}
     for row in db.execute(statement).mappings():
@@ -171,10 +244,159 @@ def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends
         if not batches[batch_id]:
             raise HTTPException(400, f"Import batch {batch_id} is empty.")
 
-    return reconcile_transactions(batches[a], batches[b])
+    return batches[a], batches[b]
 
 
-@app.post("/reconcile")
+@business.post("/reconcile/batches", response_model=list[ReconciliationResultResponse])
+def reconcile_batches(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+    return reconcile_transactions(*load_batch_sources(request, db))
+
+
+@business.post("/reconciliation-runs", response_model=RunResponse, status_code=201)
+def create_run(request: BatchReconciliationRequest, db: Session = Depends(get_db)):
+    try:
+        with db.begin():
+            sources = load_batch_sources(request, db)
+            results = reconcile_transactions(*sources, include_details=True)
+            matched = sum(result["status"] == "MATCHED" for result in results)
+            run = ReconciliationRun(
+                **request.model_dump(),
+                total_references=len(results),
+                matched_count=matched,
+                discrepancy_count=len(results) - matched,
+            )
+            db.add(run)
+            db.flush()
+            db.add_all(ReconciliationResult(run_id=run.id, **result) for result in results)
+            summary = RunResponse.model_validate(run)
+        redis_store.invalidate("summary", "trends")
+        return summary
+    except SQLAlchemyError as exc:
+        logger.error("Reconciliation run creation failed")
+        raise HTTPException(500, "Failed to save reconciliation run.") from exc
+
+
+@business.get("/reconciliation-runs", response_model=list[RunResponse])
+def list_runs(skip: int = 0, limit: int = 100, db: Session = Depends(get_db)):
+    validate_pagination(skip, limit)
+    return (
+        db.query(ReconciliationRun)
+        .order_by(ReconciliationRun.created_at.desc(), ReconciliationRun.id.desc())
+        .offset(skip)
+        .limit(limit)
+        .all()
+    )
+
+
+@business.get("/reconciliation-runs/{run_id}", response_model=RunResponse)
+def get_run(run_id: int, db: Session = Depends(get_db)):
+    run = db.get(ReconciliationRun, run_id)
+    if run is None:
+        raise HTTPException(404, "Reconciliation run not found.")
+    return run
+
+
+@business.get("/reconciliation-runs/{run_id}/results", response_model=list[RunResultResponse],
+              response_model_exclude_unset=True)
+def list_run_results(
+    run_id: int,
+    response: Response,
+    status: ReconciliationStatus | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    reference: str = Query("", max_length=100),
+    discrepancies: bool = False,
+    detailed: bool = False,
+    focus_id: int | None = Query(None, gt=0),
+    db: Session = Depends(get_db),
+):
+    validate_pagination(skip, limit)
+    run = get_run(run_id, db)
+    query = db.query(ReconciliationResult).filter_by(run_id=run_id)
+    if discrepancies:
+        query = query.filter(ReconciliationResult.status != "MATCHED")
+    if status is not None:
+        query = query.filter_by(status=status)
+    if reference.strip():
+        query = query.filter(ReconciliationResult.transaction_reference.icontains(
+            reference.strip(), autoescape=True))
+    if focus_id is not None:
+        if not query.filter_by(id=focus_id).count():
+            raise HTTPException(404, "Result is not in this selection.")
+        position = query.filter(ReconciliationResult.id < focus_id).count()
+        skip = position // limit * limit
+    response.headers["X-Page-Offset"] = str(skip)
+    response.headers["X-Total-Count"] = str(query.count())
+    rows = query.order_by(ReconciliationResult.id).offset(skip).limit(limit).all()
+    if detailed:
+        return analytics.detailed_rows(db, run, rows)
+    # Keep the original discrepancy-only representation for existing consumers.
+    return [dict(id=row.id, run_id=run_id, transaction_reference=row.transaction_reference,
+                 status=row.status, details=None if row.status == "MATCHED" else row.details)
+            for row in rows]
+
+
+@business.get("/analytics/summary", response_model=DashboardSummary)
+def dashboard_summary(db: Session = Depends(get_db)):
+    """Rates are percentages of references in the latest saved run only."""
+    return redis_store.cached("summary", (), lambda: analytics.dashboard(db))
+
+
+@business.get("/analytics/runs/{run_id}", response_model=RunAnalytics)
+def run_analytics(run_id: int, db: Session = Depends(get_db)):
+    """Duplicate rows count occurrences beyond the first in each source batch."""
+    return redis_store.cached("run", (run_id,), lambda: analytics.run_statistics(db, get_run(run_id, db)))
+
+
+@business.get("/analytics/trends", response_model=list[DailyTrend])
+def reconciliation_trends(
+    start_date: date | None = None,
+    end_date: date | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    """Daily run activity, inclusive UTC dates. Repeated runs count as additional checks."""
+    validate_pagination(skip, limit)
+    if start_date and end_date and start_date > end_date:
+        raise HTTPException(400, "start_date cannot be after end_date.")
+    params = (start_date, end_date, skip, limit)
+    return redis_store.cached("trends", params, lambda: analytics.daily_trends(db, *params))
+
+
+@business.get("/analytics/transactions", response_model=list[TransactionGroup])
+def transaction_analytics(
+    source: str | None = Query(None, min_length=1, max_length=50, pattern=r"\S"),
+    status: Literal["SUCCESS", "PENDING", "FAILED"] | None = None,
+    currency: Literal["INR", "USD", "EUR", "GBP"] | None = None,
+    skip: int = 0,
+    limit: int = 100,
+    db: Session = Depends(get_db),
+):
+    """One row per source, transaction status and currency, including manual entries."""
+    validate_pagination(skip, limit)
+    params = (skip, limit, source, status, currency)
+    return redis_store.cached("transactions", params, lambda: analytics.transaction_groups(db, *params))
+
+
+@business.get(
+    "/reconciliation-runs/{run_id}/export",
+    response_class=StreamingResponse,
+    responses={200: {"content": {"text/csv": {"schema": {"type": "string"}}}}},
+)
+def export_run(run_id: int, status: ReconciliationStatus | None = None,
+               layout: Literal["machine", "analyst"] = "machine", db: Session = Depends(get_db)):
+    """Structured analyst output or the original JSON-in-CSV format."""
+    run = get_run(run_id, db)
+    return StreamingResponse(
+        (analytics.analyst_export(db, run, status) if layout == "analyst"
+         else analytics.export_results(db, run_id, status)),
+        media_type="text/csv",
+        headers={"Content-Disposition": f'attachment; filename="reconciliation-{run_id}.csv"'},
+    )
+
+
+@business.post("/reconcile")
 def reconcile(
     request: ReconciliationRequest,
     db: Session = Depends(get_db)
@@ -204,6 +426,7 @@ def reconcile(
 
     except SQLAlchemyError:
         db.rollback()
+        logger.error("Reconciliation result persistence failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to save reconciliation results"
@@ -211,13 +434,19 @@ def reconcile(
 
     return results
 
-@app.get("/reconciliation-results")
+@business.get("/reconciliation-results")
 def get_reconciliation_results(db: Session = Depends(get_db)):
-    return (
-        db.query(ReconciliationResult)
+    # Keep the original endpoint limited to legacy submissions and its original fields.
+    statement = (
+        select(
+            ReconciliationResult.id,
+            ReconciliationResult.transaction_reference,
+            ReconciliationResult.status,
+        )
+        .where(ReconciliationResult.run_id.is_(None))
         .order_by(ReconciliationResult.id.desc())
-        .all()
     )
+    return db.execute(statement).mappings().all()
     
 
 MAX_CSV_BYTES = 5 * 1024 * 1024
@@ -234,7 +463,7 @@ def reject_existing_import(db: Session, file_hash: str) -> None:
         raise HTTPException(409, "This CSV file has already been imported.")
 
 
-@app.post("/transactions/import-csv")
+@business.post("/transactions/import-csv")
 def import_transactions_csv(
     file: UploadFile = File(...),
     db: Session = Depends(get_db)
@@ -278,7 +507,7 @@ def import_transactions_csv(
             raise HTTPException(
                 status_code=400,
                 detail={
-                    "message": "CSV contains missing required columns.",
+                    "message": "CSV contains missing required columns. Add " + ", ".join(sorted(required_columns.difference(headers))) + ".",
                     "required_columns": sorted(required_columns),
                 }
             )
@@ -306,16 +535,13 @@ def import_transactions_csv(
                     "transaction_date": row["transaction_date"],
                 })
 
-            except ValueError as exc:
+            except ValidationError as exc:
                 total_errors += 1
                 if len(errors) < MAX_CSV_ERRORS:
-                    errors.append({"row": row_number, "error": str(exc)})
+                    errors.append({"row": row_number, "issues": safe_issues(exc.errors())})
                 continue
 
             if not total_errors:
-                # SQLite drops offsets on storage. Preserve the instant as UTC.
-                if transaction.transaction_date.tzinfo is not None:
-                    transaction.transaction_date = transaction.transaction_date.astimezone(timezone.utc)
                 transactions.append(Transaction(**transaction.model_dump()))
 
         if errors:
@@ -354,6 +580,7 @@ def import_transactions_csv(
 
         db.add_all(transactions)
         db.commit()
+        redis_store.invalidate("transactions", "summary")
 
         return {
             "message": "CSV imported successfully.",
@@ -375,6 +602,7 @@ def import_transactions_csv(
 
     except SQLAlchemyError:
         db.rollback()
+        logger.error("CSV import failed")
         raise HTTPException(
             status_code=500,
             detail="Failed to import transactions."
@@ -382,3 +610,6 @@ def import_transactions_csv(
 
     finally:
         file.file.close()
+
+
+app.include_router(business)

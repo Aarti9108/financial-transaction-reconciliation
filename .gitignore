@@ -7,6 +7,7 @@ venv/
 # Environment variables and secrets
 .env
 .env.*
+!.env.example
 
 # Test and tooling caches
 .pytest_cache/
@@ -20,3 +21,65 @@ venv/
 
 # Local CSV import trials
 /batch_test_*.csv
+
+# Private configuration, keys and local tooling
+*.pem
+*.key
+*.pfx
+*.p12
+.pgpass
+pgpass.conf
+.npmrc
+.secrets/
+credentials*.json
+.idea/
+.DS_Store
+Thumbs.db
+env/
+.tox/
+.ruff_cache/
+.coverage*
+htmlcov/
+node_modules/
+coverage/
+dist/
+build/
+*.egg-info/
+*.tsbuildinfo
+.cache/
+*.tmp
+*.temp
+*.swp
+*.bak
+*.local
+/tmp/
+
+# Database files and exports
+*.dump
+*.backup
+*.sql
+*.sql.gz
+*.db
+*.sqlite*
+*.rdb
+*.aof
+*.csv
+!/sample-data/*.csv
+/backups/
+
+# Local reports, original design and browser evidence
+/TEST_REPORT.md
+/PHASE_*_REPORT.md
+/design-reference/
+/testing/evidence/
+/testing/phase*/
+/testing/output/
+playwright-report/
+test-results/
+*.har
+*.webm
+*.png
+*.jpg
+*.jpeg
+*.webp
+!/docs/screenshots/*.png
