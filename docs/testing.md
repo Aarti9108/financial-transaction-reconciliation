@@ -6,14 +6,16 @@
 
 | Layer | Passed in the full local run | Unit counted |
 |---|---:|---|
-| Backend | 136 | pytest cases with SQLite and fakeredis |
+| Backend | 140 | pytest cases including four deployment checks |
 | Frontend | 13 | Vitest cases with jsdom and HTTP fixtures |
 | API | 79 | Checks against FastAPI, PostgreSQL and Redis |
 | Timezones | 10 | Five timestamp pairs in each of Asia/Calcutta and UTC |
 | Browser | 122 | Playwright assertions in Edge |
-| Total | 360 | Cases and individual assertions |
+| Total | 364 | Cases and individual assertions |
 
 An integration test function can verify many behaviors. The totals count those checks once, excluding the wrapper functions, retries, screenshots, migration rehearsals and build steps. The [workflow](../.github/workflows/ci.yml) runs the first two layers, TypeScript, ESLint and the production build on pushes and pull requests. The table describes local verification only.
+
+The [deployment tests](../tests/test_deployment.py) exercise routing with temporary assets, HTTPS session behavior, empty-only demo initialization and offline TLS client configuration. They require no hosted resources. The original 360 total predates these four cases.
 
 ## Optional Windows integration run
 

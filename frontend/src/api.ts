@@ -82,10 +82,9 @@ export interface Result {
   } | null;
 }
 
-const base = (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(
-  /\/$/,
-  "",
-);
+const base = import.meta.env.PROD
+  ? "/api"
+  : (import.meta.env.VITE_API_URL || "http://localhost:8000").replace(/\/$/, "");
 let token = "";
 let deadline = 0;
 let timer: number | undefined;
