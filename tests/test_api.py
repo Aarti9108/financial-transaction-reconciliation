@@ -1220,3 +1220,65 @@ def test_reconcile_invalid_currency():
     )
 
     assert response.status_code == 422
+
+
+
+def test_detailed_matches_are_immutable_and_legacy_is_guarded(run_sources):
+    run = save_run(run_sources)
+    path = f"/reconciliation-runs/{run['id']}/results?status=MATCHED&detailed=true"
+    details = client.get(path).json()[0]["details"]
+    assert details["source_a"][0]["source"] == "A"
+    assert details["source_b"][0]["transaction_date"] == "2026-01-01T19:30:00Z"
+    with TestingSessionLocal.begin() as db:
+        db.query(Transaction).filter_by(source="A", transaction_reference="OK").one().amount = Decimal("17.00")
+    assert client.get(path).json()[0]["details"] == details
+    with TestingSessionLocal.begin() as db:
+        db.query(ReconciliationResult).filter_by(status="MATCHED").one().details = None
+    assert client.get(path).json()[0]["details"] is None
+    with TestingSessionLocal.begin() as db:
+        db.query(Transaction).filter_by(source="A", transaction_reference="OK").one().amount = Decimal("15.00")
+    assert client.get(path).json()[0]["details"]["recovered"] is True
+
+
+def test_analyst_csv_precision_missing_and_duplicates(run_sources):
+    run = save_run(run_sources)
+    path = f"/reconciliation-runs/{run['id']}/export?layout=analyst"
+    rows = list(csv.DictReader(io.StringIO(client.get(path).text)))
+    assert len(rows) == 5 and "details" not in rows[0]
+    amt, dup1, dup2, matched, missing = rows
+    diff = "amount_difference_a_minus_b"
+    assert amt[diff] == "0.01" and amt["a_amount"] == "9999999999.99"
+    assert dup1[diff] == dup2[diff] == "" and dup2["occurrence"] == "2"
+    assert matched[diff] == "0.00" and matched["a_source"] == "A"
+    assert missing["b_amount"] == missing[diff] == ""
+
+
+def test_analyst_csv_cross_currency_and_formula_safety():
+    a = import_rows("=ref,+A,2,USD,SUCCESS,2026-01-01")
+    b = import_rows("=ref,@B,1,INR,SUCCESS,2026-01-01")
+    run = save_run(dict(source_a_batch_id=a, source_b_batch_id=b))
+    result = client.get(f"/reconciliation-runs/{run['id']}/export?layout=analyst")
+    row = next(csv.DictReader(io.StringIO(result.text)))
+    assert row["amount_difference_a_minus_b"] == ""
+    assert (row["transaction_reference"],row["a_source"],row["b_source"]) == ("'=ref","'+A","'@B")
+
+
+def test_filtered_focus_page():
+    a = import_rows(*[f"Q{i:03},A,1,GBP,SUCCESS,2026-01-01" for i in range(175)])
+    b = import_rows("Q000,B,1,GBP,SUCCESS,2026-01-01")
+    run = save_run(dict(source_a_batch_id=a, source_b_batch_id=b))
+    path = f"/reconciliation-runs/{run['id']}/results?discrepancies=true&limit=50"
+    last = client.get(path+"&reference=q174").json()[0]
+    response = client.get(path+f"&focus_id={last['id']}")
+    assert response.headers["x-page-offset"] == "150"
+    assert response.headers["x-total-count"] == "174"
+    assert len(response.json()) == 24 and response.json()[-1] == last
+    assert client.get(path+"&reference=%25").json() == []
+
+
+def test_csv_validation_omits_values_and_explains_fields():
+    result = upload_csv(b"transaction_reference,source,amount,currency,status,transaction_date\n"
+                        b"A,B,private-value,XYZ,OTHER,not-a-date\n")
+    assert result.status_code == 422 and "private-value" not in result.text
+    issues = result.json()["detail"]["errors"][0]["issues"]
+    assert {i["field"] for i in issues} == {"amount","currency","status","transaction_date"}

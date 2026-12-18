@@ -378,3 +378,84 @@ def test_invalid_cors_configuration_fails_closed(monkeypatch, origin):
     monkeypatch.setenv("CORS_ORIGINS", origin)
     with pytest.raises(RuntimeError):
         auth.read_config()
+
+
+
+def test_session_rotation_csrf_and_logout(client, password, sessions):
+    from backend.models import RefreshSession
+    response = login(client, "admin@example.org", password)
+    raw = client.cookies.get("ledgerly_local")
+    assert raw and "httponly" in response.headers["set-cookie"].lower()
+    assert "samesite=strict" in response.headers["set-cookie"].lower()
+    with sessions() as db:
+        row = db.scalar(select(RefreshSession))
+        assert row.token_hash == auth.hashlib.sha256(raw.encode()).hexdigest()
+        assert raw not in str(vars(row))
+    assert client.post("/auth/refresh").status_code == 403
+    csrf = {"X-Ledgerly": "1"}
+    for path in ("/auth/refresh", "/auth/logout"):
+        assert client.post(path, headers={**csrf, "Origin": "https://other.example.org"}).status_code == 403
+    refreshed = client.post("/auth/refresh", headers=csrf)
+    assert refreshed.status_code == 200
+    assert raw != client.cookies.get("ledgerly_local")
+    bearer = {"Authorization": "Bearer " + refreshed.json()["access_token"]}
+    assert client.get("/auth/me", headers=bearer).status_code == 200
+    assert client.post("/auth/logout", headers=csrf).status_code == 204
+    assert not client.cookies.get("ledgerly_local")
+    assert client.get("/auth/me", headers=bearer).status_code == 401
+    assert client.post("/auth/refresh", headers=csrf).status_code == 401
+
+
+def test_expired_cookie_and_replayed_generation(client, password, sessions):
+    from backend.models import RefreshSession
+    csrf = {"X-Ledgerly": "1"}
+    login(client, "viewer@example.org", password)
+    original = client.cookies.get("ledgerly_local")
+    assert client.post("/auth/refresh", headers=csrf).status_code == 200
+    with sessions.begin() as db:
+        db.get(RefreshSession, original.split(".")[0]).rotated_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    with TestClient(app) as replay:
+        replay.cookies.set("ledgerly_local", original)
+        assert replay.post("/auth/refresh", headers=csrf).status_code == 401
+    assert client.post("/auth/refresh", headers=csrf).status_code == 401
+    login(client, "viewer@example.org", password)
+    with sessions.begin() as db:
+        sid = client.cookies.get("ledgerly_local").split(".")[0]
+        db.get(RefreshSession, sid).expires_at = datetime.now(timezone.utc) - timedelta(seconds=5)
+    assert client.post("/auth/refresh", headers=csrf).status_code == 401
+
+
+def test_https_cookie_and_login_origin(sessions, password):
+    with TestClient(app, base_url="https://finance.example.org") as browser:
+        data = {"email": "admin@example.org", "password": password}
+        headers = {"X-Ledgerly": "1", "Origin": "https://evil.example.org"}
+        assert browser.post("/auth/login", json=data, headers=headers).status_code == 403
+        headers["Origin"] = "https://finance.example.org"
+        cookie = browser.post("/auth/login", json=data, headers=headers).headers["set-cookie"]
+        assert "__Host-ledgerly=" in cookie and "Secure" in cookie and "HttpOnly" in cookie
+        assert browser.post("/auth/refresh", headers=headers).status_code == 200
+
+
+def test_directory_paging_permissions_and_activation(client, sessions, password):
+    admin = headers(sessions, "ADMIN")
+    for role in ("VIEWER", "ANALYST"):
+        assert client.get("/users", headers=headers(sessions, role)).status_code == 403
+    page = client.get("/users?limit=1&skip=1", headers=admin).json()
+    assert page["total"] == 3 and page["items"][0]["id"] == 2
+    assert set(page["items"][0]) == {"id", "email", "role", "is_active", "created_at"}
+    assert client.get("/users?q=%25", headers=admin).json()["total"] == 0
+    assert client.get("/users?q=VIEW&role=VIEWER", headers=admin).json()["total"] == 1
+    login(client, "viewer@example.org", password)
+    assert client.patch("/users/3/active", headers=admin, json={"is_active": False}).status_code == 200
+    assert client.get("/users?active=false&q=3", headers=admin).json()["total"] == 1
+    assert client.post("/auth/refresh", headers={"X-Ledgerly": "1"}).status_code == 401
+    assert client.get("/users?limit=101", headers=admin).status_code == 422
+
+
+def test_safe_field_guidance(client, sessions):
+    result = client.post("/users", headers=headers(sessions, "ADMIN"),
+                         json={"email": "private-invalid", "password": "private", "role": "ROOT"})
+    assert result.status_code == 422
+    assert "private" not in result.text and "ROOT" not in result.text
+    assert {v["field"] for v in result.json()["issues"]} == {"email", "password", "role"}
+    assert "15" in result.json()["detail"]
