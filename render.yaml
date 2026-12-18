@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: ledgerly
+    runtime: python
+    region: singapore
+    plan: free
+    autoDeployTrigger: "off"
+    buildCommand: python -m pip install -r requirements.txt && npm --prefix frontend ci --include=dev && npm --prefix frontend run build
+    startCommand: python -m uvicorn backend.web:create_app --factory --host 0.0.0.0 --port $PORT --workers 1 --limit-concurrency 16 --no-proxy-headers --no-access-log
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.13.18"
+      - key: NODE_VERSION
+        value: "24.24.0"
+      - key: PYTHON_DOTENV_DISABLED
+        value: "1"
+      - key: COOKIE_SECURE
+        value: "1"
+      - key: JWT_EXPIRE_MINUTES
+        value: "30"
+      - key: REDIS_PREFIX
+        value: ledgerly-render-demo
+      - key: JWT_SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false

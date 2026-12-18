@@ -4,7 +4,9 @@ import hmac
 import logging
 import os
 import secrets
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from threading import BoundedSemaphore
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -28,6 +30,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter()
 bearer = HTTPBearer(auto_error=False)
 hasher = PasswordHasher()
+# Bound simultaneous Argon2 allocations on the single 512 MB service.
+password_slots = BoundedSemaphore(2) if os.getenv("RENDER") == "true" else nullcontext()
 Role = Literal["ADMIN", "ANALYST", "VIEWER"]
 
 
@@ -126,8 +130,9 @@ def login(payload: Login, request: Request, response: Response, db: Session = De
     reservations = login_throttle.reserve(payload.email, peer)
     user = db.scalar(select(User).where(User.email == payload.email))
     try:
-        verified = hasher.verify(user.password_hash if user else DUMMY_HASH,
-                                 payload.password.get_secret_value())
+        with password_slots:
+            verified = hasher.verify(user.password_hash if user else DUMMY_HASH,
+                                     payload.password.get_secret_value())
     except (InvalidHashError, VerificationError):
         verified = False
     if not verified or not user or not user.is_active:
@@ -198,8 +203,9 @@ def admin(user: PublicUser = Depends(current_user)):
 
 
 def new_user(payload: CreateUser):
-    return User(email=payload.email, role=payload.role,
-                password_hash=hasher.hash(payload.password.get_secret_value()))
+    with password_slots:
+        return User(email=payload.email, role=payload.role,
+                    password_hash=hasher.hash(payload.password.get_secret_value()))
 
 
 def lock_user_writes(db: Session):
@@ -264,6 +270,8 @@ def check_browser(request: Request):
     # may make credentialed cross-origin requests.
     origin = request.headers.get("origin")
     allowed = [*CORS_ORIGINS, str(request.base_url).rstrip("/")]
+    if os.getenv("RENDER") == "true":
+        allowed = ["https://" + os.environ["RENDER_EXTERNAL_HOSTNAME"]]
     if request.headers.get("x-ledgerly") != "1" or (origin and origin not in allowed):
         raise HTTPException(403, "Untrusted browser request.")
 

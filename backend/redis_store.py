@@ -7,6 +7,7 @@ import os
 import secrets
 from math import ceil
 from threading import Lock
+from urllib.parse import urlsplit
 
 from fastapi import HTTPException
 from pydantic import TypeAdapter, ValidationError
@@ -18,13 +19,27 @@ from backend.schemas import DashboardSummary, RunAnalytics, DailyTrend, Transact
 
 logger = logging.getLogger(__name__)
 PREFIX = (os.getenv("REDIS_PREFIX") or "financial-reconciliation") + ":v1"
-try:
-    client = Redis.from_url(
-        os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/0",
-        socket_connect_timeout=0.5, socket_timeout=0.5, retry=Retry(NoBackoff(), 0),
-    )
-except (ValueError, TypeError):
-    raise RuntimeError("Invalid Redis configuration.") from None
+
+
+def build_client(url, *, production=False):
+    try:
+        parsed = urlsplit(url)
+        if production and (parsed.scheme != "rediss" or not parsed.hostname
+                           or not parsed.password or parsed.query):
+            raise ValueError
+        tls = parsed.scheme == "rediss"
+        return Redis.from_url(
+            url, max_connections=8, health_check_interval=30,
+            socket_connect_timeout=5 if tls else 0.5,
+            socket_timeout=3 if tls else 0.5, retry=Retry(NoBackoff(), 0),
+            **({"ssl_cert_reqs": "required", "ssl_check_hostname": True} if tls else {}),
+        )
+    except (ValueError, TypeError):
+        raise RuntimeError("Invalid Redis configuration.") from None
+
+
+client = build_client(os.getenv("REDIS_URL") or "redis://127.0.0.1:6379/0",
+                      production=os.getenv("RENDER") == "true")
 
 
 def available():

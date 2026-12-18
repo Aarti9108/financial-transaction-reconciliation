@@ -10,7 +10,7 @@ A settlement can balance in total while individual payments are missing, duplica
 
 ![Dashboard with transaction counts, daily comparisons and discrepancy types](docs/screenshots/dashboard.png)
 
-[Run locally](#run-locally) · [Try the sample](#try-the-sample) · [API guide](docs/api.md) · [Testing](docs/testing.md)
+[Run locally](#run-locally) · [Try the sample](#try-the-sample) · [API guide](docs/api.md) · [Testing](docs/testing.md) · [Render setup](docs/deployment.md)
 
 ## From statement to investigation
 
@@ -202,7 +202,7 @@ npm.cmd test
 npm.cmd run build
 ```
 
-The last full isolated verification passed **360 tests and individual assertions**. This combines 136 pytest cases, 13 Vitest cases, 79 API assertions, 10 timezone cases and 122 Playwright assertions. The grouped integration checks are counted individually, without adding their wrapper tests. [Testing notes](docs/testing.md) distinguish this local run from the smaller [CI workflow](.github/workflows/ci.yml).
+The last full isolated verification passed **364 tests and individual assertions**. This combines 140 pytest cases, 13 Vitest cases, 79 API assertions, 10 timezone cases and 122 Playwright assertions. The grouped integration checks are counted individually, without adding their wrapper tests. [Testing notes](docs/testing.md) distinguish this local run from the smaller [CI workflow](.github/workflows/ci.yml).
 
 ## Security and limits
 
